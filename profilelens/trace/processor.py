@@ -5,10 +5,17 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
+import re
+import subprocess
+import sys
+import zlib
 import os
 import time
 import warnings
+from contextlib import contextmanager, redirect_stdout
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +39,129 @@ COMMON_TABLES = (
 DEFAULT_LOAD_TIMEOUT = 300
 
 
+_TRACE_EVENTS = re.compile(rb'"traceEvents"\s*:')
+_STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+
+
+def _outside_strings(chunk: bytes) -> tuple[bytes, bytes]:
+    """Track structural brackets across chunks while ignoring quoted strings."""
+    if b"\\" in chunk:
+        text = _STRING.sub(b"", chunk)
+        outside, quote, tail = text.partition(b'"')
+    else:
+        parts = chunk.split(b'"')
+        outside = b"".join(parts[::2])
+        quote = b'"' if len(parts) % 2 == 0 else b""
+        tail = b""
+    escaped = (len(tail) - len(tail.rstrip(b"\\"))) % 2
+    return outside, quote + (b"\\" if quote and escaped else b"")
+
+
+def check_export(path: Path) -> None:
+    """Check Kineto export completeness with bounded memory before ranking."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    found, depth, tail, last, prefix = False, 0, b"", b"", b""
+    try:
+        with opener(path, "rb") as stream:
+            while chunk := stream.read(1 << 16):
+                found = found or bool(_TRACE_EVENTS.search(tail + chunk))
+                tail, last = chunk[-32:], chunk.rstrip()[-1:] or last
+                text, prefix = _outside_strings(prefix + chunk)
+                depth += text.count(b"{") + text.count(b"[") - text.count(b"}") - text.count(b"]")
+                if depth < 0:
+                    raise ValueError("closes a bracket that was not opened")
+    except (OSError, EOFError, zlib.error) as error:
+        detail = " (the traceEvents key is there, but the export was cut off)" if found else ""
+        raise ValueError(f"cannot be read to its end{detail}: {error}") from error
+    if not found:
+        raise ValueError("has no traceEvents" + (" (the file is empty)" if not path.stat().st_size else ""))
+    if prefix or depth:
+        reason = "inside a string" if prefix else f"{depth} bracket(s) still open"
+        raise ValueError(f"ends in the middle of its JSON document ({reason})")
+    if last not in (b"}", b"]"):
+        raise ValueError("ends with text, not a closing bracket")
+
+
+class TraceProcessorUnavailable(RuntimeError):
+    """No usable Perfetto trace processor binary is available."""
+
+
+class TraceLoadError(ValueError):
+    """A trace export failed to load."""
+
+
+def trace_processor_source() -> dict:
+    """Describe local trace_processor_shell availability without downloading a binary."""
+    configured = os.environ.get("TRACE_PROCESSOR_BIN")
+    if configured:
+        return {"source": "TRACE_PROCESSOR_BIN", "path": configured, "present": os.path.isfile(configured),
+                "note": "the binary named by TRACE_PROCESSOR_BIN"}
+    try:
+        import platform
+
+        from perfetto.prebuilts.manifests.trace_processor_shell import TRACE_PROCESSOR_SHELL_MANIFEST
+    except Exception as error:  # noqa: BLE001
+        return {"source": "no_perfetto", "path": None, "present": False,
+                "note": f"the perfetto package is not importable ({type(error).__name__}: {error})"}
+    machine = platform.machine().lower()
+    entry = next((item for item in TRACE_PROCESSOR_SHELL_MANIFEST
+                  if item.get("platform") == sys.platform.lower() and machine in item.get("machine", [])), None)
+    if entry is None or not entry.get("url"):
+        return {"source": "no_prebuilt", "path": None, "present": False,
+                "note": f"the perfetto package has no trace_processor_shell for {sys.platform}-{machine}; "
+                        "set TRACE_PROCESSOR_BIN"}
+    root, extension = os.path.splitext(entry["file_name"])
+    cached = os.path.join(os.path.expanduser("~"), ".local", "share", "perfetto", "prebuilts",
+                          f"{root}-{entry['sha256'][:16]}{extension}")
+    if os.path.exists(cached):
+        return {"source": "cached", "path": cached, "present": True,
+                "note": "downloaded earlier by the perfetto package (SHA-256 verified then)"}
+    return {"source": "download_on_first_use", "path": cached, "present": False, "url": entry["url"],
+            "note": "not on this machine: the perfetto package downloads it with curl on first use (needs "
+                    "network); set TRACE_PROCESSOR_BIN to a trace_processor_shell to avoid the download"}
+
+
+@lru_cache(maxsize=4)
+def trace_processor_version(path: str | None) -> str | None:
+    """Read the installed trace processor version when available."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        done = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = (done.stdout or done.stderr or "").strip().splitlines()
+    return text[0].strip() if text else None
+
+
+@contextmanager
+def open_profile_trace(path: Path):
+    """Report processor setup errors separately from broken trace exports."""
+    source = trace_processor_source()
+    if not source["present"] and source["source"] != "download_on_first_use":
+        detail = f"TRACE_PROCESSOR_BIN: {source['path']} (no such file)" if source["path"] else source["note"]
+        raise TraceProcessorUnavailable(detail)
+    try:
+        lens = TraceProc(str(path), strict_gzip=True)
+    except (OSError, ValueError) as error:
+        raise TraceLoadError(f"{path.name}: {error}") from error
+    try:
+        with redirect_stdout(sys.stderr):
+            _, error = lens._ensure_loaded()
+        if error:
+            if source["source"] == "download_on_first_use":
+                raise TraceProcessorUnavailable(f"Perfetto unavailable: {error}. Set TRACE_PROCESSOR_BIN.")
+            raise TraceLoadError(f"{path.name}: {error}")
+        yield lens, {**source, "version": trace_processor_version(source.get("path"))}
+    finally:
+        lens.close()
+
+
 class TraceProc:
     """Wrap Perfetto ``TraceProcessor`` for a trace file or a running server."""
 
-    def __init__(self, trace_path: str | None = None, *, addr: str | None = None) -> None:
+    def __init__(self, trace_path: str | None = None, *, addr: str | None = None,
+                 strict_gzip: bool = False) -> None:
         if not trace_path and not addr:
             raise ValueError("Either trace_path or addr must be provided")
         if trace_path and addr:
@@ -48,41 +174,50 @@ class TraceProc:
             if not path.exists():
                 raise FileNotFoundError(f"Trace file not found: {trace_path}")
             resolved = str(path.resolve())
-            if resolved.endswith(".json.gz") or resolved.endswith(".trace.json.gz"):
-                resolved = self._decompress_gz(resolved)
+            if resolved.endswith(".json.gz") or (strict_gzip and resolved.endswith(".gz")):
+                self._tmp_decompressed = self._decompress_gz(resolved, strict=strict_gzip)
+                resolved = self._tmp_decompressed
             self._trace_path: str | None = resolved
         else:
             self._trace_path = None
         self._tp: Any | None = None
 
     @staticmethod
-    def _decompress_gz(gz_path: str) -> str:
-        """Decompress a ``.json.gz`` trace to a temp file for Perfetto."""
-        import gzip
+    def _decompress_gz(gz_path: str, *, strict: bool = False) -> str:
+        """Allow prefix recovery for interactive queries and require complete exports for ranking."""
         import tempfile
 
-        stem = Path(gz_path).stem
-        tmp = tempfile.NamedTemporaryFile(
-            prefix="profilelens_", suffix=f"_{stem}", delete=False,
-        )
+        tmp = tempfile.NamedTemporaryFile(prefix="profilelens_", suffix=f"_{Path(gz_path).stem}", delete=False)
         logger.info("Decompressing %s -> %s", gz_path, tmp.name)
-        bytes_written = 0
         try:
-            with gzip.open(gz_path, "rb") as fin:
+            with tmp, gzip.open(gz_path, "rb") as source:
                 while True:
-                    chunk = fin.read(64 * 1024 * 1024)
+                    try:
+                        chunk = source.read(64 * 1024 * 1024)
+                    except (EOFError, OSError, zlib.error) as error:
+                        if strict:
+                            raise ValueError(f"Invalid compressed trace: {error}") from error
+                        logger.warning("Gzip decompression incomplete (%s); recovered %.1f MB. Trace may be truncated.",
+                                       str(error), tmp.tell() / 1e6)
+                        break
                     if not chunk:
                         break
                     tmp.write(chunk)
-                    bytes_written += len(chunk)
-        except (gzip.BadGzipFile, EOFError, OSError) as exc:
-            logger.warning(
-                "Gzip decompression incomplete (%s); recovered %.1f MB. "
-                "Trace may be truncated.",
-                exc, bytes_written / 1e6,
-            )
-        tmp.close()
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
         return tmp.name
+
+    def close(self) -> None:
+        """Release the trace processor and only the temporary file this instance created."""
+        backend, self._tp = self._tp, None
+        try:
+            if backend is not None:
+                backend.close()
+        finally:
+            if self._tmp_decompressed:
+                Path(self._tmp_decompressed).unlink(missing_ok=True)
+                self._tmp_decompressed = None
 
     @property
     def trace_path(self) -> str:
@@ -103,15 +238,15 @@ class TraceProc:
 
     @staticmethod
     def _bypass_proxy_for_localhost() -> dict[str, str | None]:
-        """Temporarily allow localhost connections go direct."""
+        """Bypass network proxies for local Perfetto connections."""
         saved: dict[str, str | None] = {}
         for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
                      "all_proxy", "ALL_PROXY"):
             saved[key] = os.environ.get(key)
             if key in os.environ:
                 del os.environ[key]
-        no_proxy = os.environ.get("no_proxy", "")
-        saved["no_proxy"] = no_proxy
+        saved["no_proxy"] = os.environ.get("no_proxy")
+        no_proxy = saved["no_proxy"] or ""
         if "localhost" not in no_proxy and "127.0.0.1" not in no_proxy:
             parts = [p for p in no_proxy.split(",") if p]
             parts.extend(["localhost", "127.0.0.1", "::1"])
@@ -120,7 +255,6 @@ class TraceProc:
 
     @staticmethod
     def _restore_proxy_env(saved: dict[str, str | None]) -> None:
-        """Restore after localhost connection is established."""
         for key, val in saved.items():
             if val is None:
                 os.environ.pop(key, None)
@@ -159,7 +293,7 @@ class TraceProc:
     _QUERY_RETRY_BASE = 0.5
 
     def query(self, sql: str, label: str = "") -> tuple[QueryResult, str | None]:
-        """Execute *sql* against the trace. Retries on transient connection errors."""
+        """Execute the trace query and retry transient connection errors."""
         tp, err = self._ensure_loaded()
         if err:
             return QueryResult(sql=sql, label=label, error=err), err
@@ -195,7 +329,6 @@ class TraceProc:
         return any(s in msg for s in ("connection refused", "connection reset", "broken pipe", "errno 111"))
 
     def _reconnect(self) -> None:
-        """Re-establish the HTTP connection to the shared server."""
         if self._tp is None or self._addr is None:
             return
         try:
@@ -206,7 +339,6 @@ class TraceProc:
             pass
 
     def list_tables(self) -> tuple[list[str], str | None]:
-        """Return table names present in the trace."""
         tp, err = self._ensure_loaded()
         if err:
             return [], err
@@ -229,7 +361,7 @@ class TraceProc:
             return [], f"Failed to list tables: {exc}"
 
     def get_schema(self, table: str) -> tuple[list[dict[str, str]], str | None]:
-        """Return column info ``[{"name": ..., "type": ...}, ...]`` for *table*."""
+        """Return each column's name and type."""
         tp, err = self._ensure_loaded()
         if err:
             return [], err
@@ -245,7 +377,7 @@ class TraceProc:
             return [], f"Schema error for '{table}': {exc}"
 
     def trace_info(self) -> tuple[TraceInfo | None, str | None]:
-        """Return high-level metadata about the loaded trace."""
+        """Return the trace path, table names and slice count."""
         tables, err = self.list_tables()
         if err:
             return None, err
