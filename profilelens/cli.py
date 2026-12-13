@@ -803,6 +803,95 @@ def setup_roofline(
         raise typer.Exit(1) from exc
 
 
+served_app = typer.Typer(
+    name="served",
+    help="Set up profiling for workloads launched by the caller.",
+    no_args_is_help=True,
+)
+app.add_typer(served_app, name="served")
+
+
+@served_app.command("prepare-trace")
+@_input_errors
+def served_prepare_trace(
+    setup: Path = typer.Argument(..., help="profilelens-trace-setup/1 JSON with run_id and an absolute evidence_root."),
+    result: Optional[Path] = typer.Option(None, "--result", help="Also save the setup result as JSON."),
+) -> None:
+    """Prepare the worker hooks before the caller launches the workload."""
+    from profilelens.profile.trace_observer import SETUP_SCHEMA, prepare_trace
+
+    document = prepare_trace(_read_json(setup, SETUP_SCHEMA))
+    text = json.dumps(document, indent=1) + "\n"
+    if result is not None:
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(text)
+    console.print_json(text)
+
+
+@served_app.command("trace-processor")
+def served_trace_processor() -> None:
+    """Check for a local Perfetto trace processor and exit with code 3 if unavailable."""
+    from profilelens.trace.processor import trace_processor_source
+
+    found = trace_processor_source()
+    console.print_json(json.dumps(found))
+    if not found["present"]:
+        raise typer.Exit(3)
+
+
+@app.command("kernel-report")
+@_input_errors
+def kernel_report(
+    request: Optional[Path] = typer.Argument(None, help="A profilelens-request/4 file for one recorded region."),
+    stop: Optional[Path] = typer.Option(None, "--stop", help="Stop verified processes left by an interrupted capture."),
+    prepare: bool = typer.Option(False, "--prepare", help="Rank once and save a counter plan for the caller."),
+    finalize: bool = typer.Option(False, "--finalize", help="Read the caller's capture and publish the prepared report."),
+) -> None:
+    """Generate a kernel report for the profiling window described in REQUEST."""
+    from profilelens import kernel_report as report
+    from profilelens.request import OriginalExportUnreadable, RequestError, load_request
+
+    if (prepare and finalize) or (stop is not None and (prepare or finalize)):
+        stderr_console.print("Error: choose only one of --prepare, --finalize and --stop", style="bold red")
+        raise typer.Exit(1)
+    if (request is None) == (stop is None):
+        stderr_console.print("Error: give exactly one of REQUEST or --stop", style="bold red", markup=False)
+        raise typer.Exit(1)
+    if stop is not None:
+        lives = report.stop(stop)
+        found = {life["result"] for life in lives}
+        status = next((name for name in ("unresolved", "not_verified", "stopped") if name in found), "nothing_running")
+        # Write plain JSON even when the terminal forces color.
+        sys.stdout.write(json.dumps({"status": status, "lives": lives}, indent=2) + "\n")
+        sys.stdout.flush()
+        if status in ("unresolved", "not_verified"):
+            # Exit 4 means worker shutdown could not be verified.
+            raise typer.Exit(4)
+        return
+    try:
+        parsed = load_request(request, prepared=finalize)
+        stage = "prepare" if prepare else "finalize" if finalize else None
+        code, result = report.run(parsed, stage=stage)
+    except OriginalExportUnreadable as exc:
+        stderr_console.print(f"Error: {exc}", style="bold red", markup=False, soft_wrap=True)
+        written = report.unreadable_export_result(request, exc)
+        if written is None:
+            raise typer.Exit(1) from exc
+        result, where = written
+        console.print_json(json.dumps({
+            "result": str(where / report.RESULT_NAME), "status": result["status"], "final": result["final"],
+            "report": result["report"], "gaps": [item["code"] for item in result["gaps"]]}))
+        raise typer.Exit(report.EXIT_CODES["failed"]) from exc
+    except RequestError as exc:
+        stderr_console.print(f"Error: {exc}", style="bold red", markup=False, soft_wrap=True)
+        raise typer.Exit(1) from exc
+    console.print_json(json.dumps({
+        "result": str(parsed.out / report.RESULT_NAME), "status": result["status"], "final": result["final"],
+        "report": result["report"], "gaps": [item["code"] for item in result["gaps"]]}))
+    if code:
+        raise typer.Exit(code)
+
+
 @app.command()
 def version() -> None:
     """Print the ProfileLens version."""
