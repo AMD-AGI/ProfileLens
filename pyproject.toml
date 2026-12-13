@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "profilelens"
-version = "1.0.0"
+version = "2.0.0"
 description = "End-to-end AMD GPU kernel performance analysis: trace-driven hotspot detection, rocprofv3 hardware-counter profiling, and empirical per-dtype roofline ranking"
 readme = "README.md"
 license = "MIT"
@@ -22,9 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
     "ruff>=0.8",
-    "markdown>=3.0", # Rendered report regression tests.
 ]
 
 [project.scripts]
