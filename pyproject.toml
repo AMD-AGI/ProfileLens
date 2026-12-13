@@ -17,7 +17,6 @@ dependencies = [
     "tomli>=2.0; python_version < '3.11'",
     "pandas>=2.0",
     "matplotlib>=3.7",
-    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

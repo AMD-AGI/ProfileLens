@@ -992,45 +992,31 @@ def schema(
 
 @app.command(name="setup-roofline")
 def setup_roofline(
-    refresh: bool = typer.Option(False, "--refresh", help="Re-fetch the pinned benchmark code even if cached."),
+    refresh: bool = typer.Option(False, "--refresh", help="Install the latest AMD roofline benchmark even if cached."),
     measure: bool = typer.Option(False, "--measure", help="Also run the microbenchmark now to populate the per-GPU peak cache."),
     device: int = typer.Option(0, "--device", help="GPU index to benchmark when --measure is set."),
 ) -> None:
-    """Fetch the pinned roofline benchmark and optionally measure peaks."""
-    from profilelens.profile.roofline_bench import (
-        ROOFLINE_REF, bench_dir, ensure_roofline_bench, is_fetched,
-    )
+    """Install rocprof-compute if needed and optionally measure reference peaks."""
+    from profilelens.profile.roofline_bench import ensure_roofline_bench, run_roofline_benchmark
 
-    if is_fetched() and not refresh:
-        console.print(f"[bold green]Roofline benchmark already cached[/bold green] "
-                      f"[dim]({bench_dir()})[/dim]")
-    else:
-        try:
-            ensure_roofline_bench(console=console, force=refresh)
-            console.print("[bold green]Roofline benchmark fetched.[/bold green]")
-        except RuntimeError as exc:
-            console.print(f"[bold red]Fetch failed:[/bold red] {exc}")
-            raise typer.Exit(1)
-    console.print(f"  [dim]pinned ref: {ROOFLINE_REF}[/dim]")
+    try:
+        if measure:
+            from profilelens.profile.rocprofv3 import find_rocprofv3, gpu_info
 
-    if measure:
-        from profilelens.profile.gpu_detect import detect_gpu
-        from profilelens.profile.roofline_bench import run_roofline_benchmark
-        cfg = load_config()
-        gpu = detect_gpu(
-            device_index=device,
-            rocprofv3_path=cfg.profiling.rocprofv3_path,
-        )
-        console.print(f"\n[bold]Measuring roofline on GPU {device} ({gpu.model})...[/bold]")
-        try:
+            cfg = load_config()
+            profiler = find_rocprofv3(cfg.profiling.rocprofv3_path)
+        src = ensure_roofline_bench(console=console, force=refresh)
+        console.print(f"Roofline benchmark: {src}", markup=False)
+        if measure:
+            gpu = gpu_info(profiler, device)
             csv = run_roofline_benchmark(
                 cfg.profiling.roofline_cache_dir, gpu.model, console=console,
                 force=True, device_index=device,
             )
-            console.print(f"[bold green]Peaks cached:[/bold green] {csv}")
-        except RuntimeError as exc:
-            console.print(f"[bold red]Measurement failed:[/bold red] {exc}")
-            raise typer.Exit(1)
+            console.print(f"Peaks cached: {csv}", markup=False)
+    except (OSError, RuntimeError) as exc:
+        console.print(f"Roofline setup failed: {exc}", style="bold red", markup=False)
+        raise typer.Exit(1) from exc
 
 
 @app.command()

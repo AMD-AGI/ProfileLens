@@ -11,8 +11,11 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from profilelens.profile import install_rocprof_sdk
 
 if TYPE_CHECKING:
     from rich.console import Console
@@ -21,29 +24,71 @@ if TYPE_CHECKING:
 _ROCPROF_PATCH_DIR = Path(__file__).resolve().parents[2] / "rocprof-patch"
 
 
-def find_rocprofv3(config_path: str = "") -> str:
-    """Locate the rocprofv3 binary."""
-    if config_path and Path(config_path).is_file():
-        return config_path
+def find_rocprofv3(config_path: str | None = None) -> str:
+    """Prefer a compatible configured or PATH launcher, otherwise use the private AMD wheel."""
+    if config_path is None:
+        from profilelens.config import load_config
+        config_path = load_config().profiling.rocprofv3_path
+    executable = shutil.which(os.path.expanduser(config_path) if config_path else "rocprofv3")
+    if executable:
+        try:
+            output = subprocess.run([executable, "--version"], text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=30, check=True).stdout
+            # Read the SDK version separately from the ROCm and compiler versions.
+            match = re.search(r"(?im)^\s*version\s*[:=]\s*v?(\d+)\.(\d+)\.(\d+)", output)
+            if match and tuple(map(int, match.groups())) >= (1, 4, 1):
+                return os.path.abspath(executable)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return str(install_rocprof_sdk.install() / install_rocprof_sdk.PROFILER)
 
-    found = shutil.which("rocprofv3")
-    if found:
-        return found
 
-    rocm_path = Path("/opt/rocm/bin/rocprofv3")
-    if rocm_path.is_file():
-        return str(rocm_path)
+def roctx_environment(profiler: str) -> dict[str, str]:
+    """Bind the worker's profiling markers without putting another HIP runtime on its library path."""
+    lib = Path(profiler).resolve().parent.parent / "lib"
+    for filename in ("librocprofiler-sdk-roctx.so.1", "librocprofiler-sdk-roctx.so"):
+        if (lib / filename).is_file():
+            return {"PROFILELENS_ROCTX_LIB": str(lib / filename)}
+    return {}
 
-    for cand in sorted(_glob.glob("/opt/rocm-*/bin/rocprofv3"), reverse=True):
-        if Path(cand).is_file() and os.access(cand, os.X_OK):
-            return cand
 
-    raise RuntimeError(
-        "rocprofv3 not found.\n"
-        "  On Ubuntu (ROCm 7.x): sudo apt install rocprofiler-sdk rocprofiler-sdk-roctx\n"
-        "  Docs: https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/install/installation.html\n"
-        "  Or set profiling.rocprofv3_path in your profilelens config."
-    )
+def run_avail(profiler: str, arguments: list[str], timeout: float = 120) -> subprocess.CompletedProcess:
+    """Ask the selected launcher's companion tool about GPUs and counter compatibility."""
+    avail = Path(profiler).with_name("rocprofv3-avail")
+    env = os.environ.copy()
+    # AMD's wheel ships the versioned library without the development symlink.
+    library = avail.resolve().parent.parent / "lib/rocprofiler-sdk/librocprofv3-list-avail.so.1"
+    if library.is_file():
+        env["ROCPROF_LIST_AVAIL_TOOL_LIBRARY"] = str(library)
+    try:
+        return subprocess.run([str(avail), *arguments], env=env, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Cannot run {avail}: {error}") from error
+
+
+@dataclass(frozen=True)
+class GpuInfo:
+    """Metric units and display label for the caller's homogeneous allocation."""
+
+    arch: str
+    model: str
+    wave_size: int
+
+
+def gpu_info(profiler: str, device_index: int = 0) -> GpuInfo:
+    """Read one representative GPU from the caller's homogeneous allocation."""
+    result = run_avail(profiler, ["-d", str(device_index), "list", "--agent"])
+    if result.returncode:
+        raise RuntimeError(f"rocprofv3-avail list --agent failed: {result.stderr.strip() or result.stdout.strip()}")
+    fields = {key.strip().lower(): value.strip() for line in result.stdout.splitlines()
+              for key, sep, value in (line.partition(":"),) if sep}
+    name = fields.get("name", "")
+    arch = re.search(r"gfx[0-9a-z]+", name + " " + fields.get("gfx_target_version", ""), re.I)
+    wave = fields.get("wave_front_size", "")
+    if not arch or not wave.isdecimal() or int(wave) <= 0:
+        raise RuntimeError("rocprofv3-avail did not report the GPU architecture and wave size")
+    model = fields.get("product_name") or fields.get("model_name") or name
+    return GpuInfo(arch.group().lower(), model, int(wave))
 
 
 def find_rocprofv3_avail(rocprofv3_path: str = "") -> str:
@@ -69,7 +114,6 @@ def find_rocprofv3_avail(rocprofv3_path: str = "") -> str:
 
 
 def _parse_counter_info(output: str) -> frozenset[str]:
-    """Extract counter names from ``rocprofv3-avail info --pmc`` output."""
     return frozenset(
         match.group(1)
         for match in re.finditer(
@@ -80,17 +124,10 @@ def _parse_counter_info(output: str) -> frozenset[str]:
 
 
 def list_available_counters(
-    rocprofv3_path: str,
+    profiler: str,
     device_index: int = 0,
 ) -> frozenset[str]:
-    """Return the counter inventory reported for one runtime GPU."""
-    avail = find_rocprofv3_avail(rocprofv3_path)
-    result = subprocess.run(
-        [avail, "-d", str(device_index), "info", "--pmc"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    result = run_avail(profiler, ["-d", str(device_index), "info", "--pmc"])
     counters = _parse_counter_info(result.stdout) if result.returncode == 0 else frozenset()
     if not counters:
         detail = (result.stderr or result.stdout).strip()
@@ -99,20 +136,14 @@ def list_available_counters(
 
 
 def counter_set_supported(
-    rocprofv3_path: str,
+    profiler: str,
     counters: tuple[str, ...],
     device_index: int = 0,
 ) -> tuple[bool, str]:
-    """Ask ROCprofiler-SDK whether *counters* fit in one pass on the GPU."""
+    """Check whether the SDK can collect all requested counters in one pass."""
     if not counters:
         return True, ""
-    avail = find_rocprofv3_avail(rocprofv3_path)
-    result = subprocess.run(
-        [avail, "-d", str(device_index), "pmc-check", *counters],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    result = run_avail(profiler, ["-d", str(device_index), "pmc-check", *counters])
     output = result.stdout.strip()
     detail = (result.stderr or output).strip()
     success_marker = "Following input counters can be collected together"
