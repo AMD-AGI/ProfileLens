@@ -14,6 +14,7 @@ dependencies = [
     "typer>=0.15",
     "perfetto>=0.7",
     "rich>=13.0",
+    "markdown-it-py>=3.0",
     "tomli>=2.0; python_version < '3.11'",
     "pandas>=2.0",
     "matplotlib>=3.7",
@@ -31,11 +32,6 @@ profilelens = "profilelens.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["profilelens"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"rocprof-patch" = "rocprof-patch"
-
-[tool.hatch.build.targets.wheel.hooks.custom]
 
 [tool.ruff]
 line-length = 100

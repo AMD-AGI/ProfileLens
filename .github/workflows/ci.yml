@@ -24,7 +24,7 @@ jobs:
       - name: Check syntax and package
         run: |
           python -m pip install build
-          python -X pycache_prefix="$RUNNER_TEMP/pycache" -m compileall -q profilelens hatch_build.py
+          python -X pycache_prefix="$RUNNER_TEMP/pycache" -m compileall -q profilelens
           python -m build --wheel --outdir "$RUNNER_TEMP/dist"
           python -m pip install "$RUNNER_TEMP"/dist/*.whl
           python -m pip check

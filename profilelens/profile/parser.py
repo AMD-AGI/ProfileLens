@@ -9,7 +9,9 @@ import csv
 import hashlib
 import math
 import os
+import re
 import statistics
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,8 +21,6 @@ from profilelens.profile.kernel_names import canonical_kernel_name
 
 @dataclass
 class KernelDispatch:
-    """Raw data from a single kernel dispatch."""
-
     kernel_name: str
     start_ns: int = 0
     end_ns: int = 0
@@ -41,8 +41,6 @@ class KernelDispatch:
 
 @dataclass
 class RankAggregate:
-    """Aggregated data for one kernel on one rank (one GPU)."""
-
     rank_key: str
     agent_id: str
     dispatch_count: int = 0
@@ -57,8 +55,6 @@ class RankAggregate:
 
 @dataclass
 class AggregatedKernel:
-    """Aggregated data across all dispatches of a kernel."""
-
     kernel_name: str
     shape_sig: str = ""
     dispatch_count: int = 0
@@ -87,7 +83,7 @@ class GraphShapeMarker:
 
 
 class ShapeMarker(tuple):
-    """Legacy ``(stem, sig, start, end)`` marker with process ownership."""
+    """Direct-launch ``(stem, sig, start, end)`` marker with process ownership."""
 
     process_id: str
 
@@ -104,7 +100,6 @@ class ShapeMarker(tuple):
         return marker
 
     def __reduce__(self):
-        """Preserve process ownership across copy/pickle operations."""
         return (type(self), (*self, self.process_id))
 
 
@@ -125,7 +120,6 @@ class RegionMarker(tuple):
         return marker
 
     def __reduce__(self):
-        """Preserve process ownership across copy/pickle operations."""
         return (type(self), (*self, self.process_id))
 
 
@@ -139,30 +133,14 @@ def _kernel_symbol_key(name: str) -> str:
     ).hexdigest()[:20]
 
 
-def _find_csv(output_dir: str, pattern: str) -> Path | None:
-    """Find the first CSV matching a pattern in the output directory."""
-    d = Path(output_dir)
-    for f in sorted(d.rglob(pattern)):
-        return f
-    return None
-
-
 def _find_all_csvs(output_dir: str, pattern: str) -> list[Path]:
-    """Find all CSVs matching a pattern in the output directory."""
     d = Path(output_dir)
     return sorted(d.rglob(pattern))
 
 
-def _safe_float(val: str) -> float:
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return 0.0
-
-
 def _safe_int(val: str) -> int:
     try:
-        # int() first: timestamps exceed float precision.
+        # Nanosecond timestamps can exceed floating-point precision.
         return int(val)
     except (ValueError, TypeError):
         try:
@@ -171,15 +149,69 @@ def _safe_int(val: str) -> int:
             return 0
 
 
+def _timestamp_pair(
+    row: dict, *, strict: bool, source: str | Path, line: int,
+) -> tuple[int, int]:
+    """Read nanoseconds as integers. Strict mode accepts decimal integer text only."""
+    values = []
+    for aliases in (("Start_Timestamp", "BeginNs"), ("End_Timestamp", "EndNs")):
+        field = next((name for name in aliases if name in row), aliases[0])
+        raw = row.get(field)
+        if strict:
+            text = str(raw).strip() if raw is not None else ""
+            if not re.fullmatch(r"\+?[0-9]+", text):
+                raise ValueError(
+                    f"{source}: row {line}, field {field}: expected a nonnegative "
+                    f"integer timestamp in nanoseconds, got {raw!r}"
+                )
+            value = int(text)
+        else:
+            value = _safe_int(raw)
+        values.append(value)
+    if strict and values[1] <= values[0]:
+        raise ValueError(
+            f"{source}: row {line}, field End_Timestamp: end must be greater than "
+            f"start ({values[0]}, {values[1]})"
+        )
+    return values[0], values[1]
+
+
 def _csv_pid(row: dict, stem_pid: str, overrides: dict[str, str] | None = None) -> str:
     pid = str(row.get("Process_Id") or row.get("Process_ID") or row.get("process-id") or stem_pid)
     return stem_pid if overrides and overrides.get(stem_pid) == pid else pid
 
 
+def _of_other_process(stem_pid: str, only_pids) -> bool:
+    """Check whether the per-process CSV belongs to an excluded worker."""
+    return bool(only_pids) and bool(stem_pid) and stem_pid not in only_pids
+
+
+def dispatch_rows(reader: csv.DictReader, source: str | Path, *, strict: bool, required=(), rejected=None):
+    """Stream native or counter rows. Only a compact counter report may skip a damaged row."""
+    try:
+        missing = [key for key in required if key not in (reader.fieldnames or ())]
+        if missing:
+            raise ValueError(f"{source}: no column {', '.join(missing)}")
+        for row in reader:
+            try:
+                if strict and None in row.values():
+                    raise ValueError(f"{source}: row {reader.line_num} is cut off")
+                start, end = _timestamp_pair(row, strict=strict, source=source, line=reader.line_num)
+            except ValueError as error:
+                if rejected is None:
+                    raise
+                rejected(error)
+                continue
+            yield row, start, end, reader.line_num
+    except csv.Error as error:
+        raise ValueError(f"{source}: line {reader.line_num} cannot be read ({error})") from error
+
+
 def parse_kernel_trace(
     output_dir: str, *, process_id_overrides: dict[str, str] | None = None,
+    strict: bool = False, only_pids: "set[str] | None" = None,
 ) -> list[KernelDispatch]:
-    """Parse all kernel_trace CSVs for timing data."""
+    """Read kernel timings, optionally restricting the scan to the requested workers' CSVs."""
     csv_paths = _find_all_csvs(output_dir, "*kernel_trace*.csv")
     if not csv_paths:
         return []
@@ -189,14 +221,14 @@ def parse_kernel_trace(
         stem_pid = os.path.basename(csv_path).split("_", 1)[0]
         if not stem_pid.isdigit():
             stem_pid = ""
+        if _of_other_process(stem_pid, only_pids):
+            continue
         with open(csv_path, newline="") as f:
             reader = csv.DictReader(f)
-            for row in reader:
+            for row, start, end, _ in dispatch_rows(reader, csv_path, strict=strict):
                 name = row.get("Kernel_Name", row.get("Name", ""))
                 if not name:
                     continue
-                start = _safe_int(row.get("Start_Timestamp", row.get("BeginNs", "0")))
-                end = _safe_int(row.get("End_Timestamp", row.get("EndNs", "0")))
                 dur = end - start if end > start else _safe_int(row.get("DurationNs", "0"))
                 dispatches.append(KernelDispatch(
                     kernel_name=name, start_ns=start, end_ns=end, duration_ns=dur,
@@ -213,9 +245,9 @@ def parse_kernel_trace(
 
 def parse_counter_collection(
     output_dir: str, *, process_id_overrides: dict[str, str] | None = None,
-    strict: bool = False,
+    strict: bool = False, only_pids: "set[str] | None" = None,
 ) -> list[KernelDispatch]:
-    """Parse all counter_collection CSVs for per-dispatch HW counter values."""
+    """Read per-dispatch hardware counters from the selected workers' CSVs."""
     csv_paths = _find_all_csvs(output_dir, "*counter_collection*.csv")
     if not csv_paths:
         csv_paths = _find_all_csvs(output_dir, "*pmc*.csv")
@@ -224,26 +256,36 @@ def parse_counter_collection(
 
     all_dispatches: list[KernelDispatch] = []
     seen_keys: set[tuple[str, str, str, str, str, int]] = set()
+    dispatch_identities: set[tuple[str, str, str, str]] = set()
 
     for csv_path in csv_paths:
         stem_pid = Path(csv_path).name.split("_", 1)[0]
         if not stem_pid.isdigit():
             stem_pid = ""
+        if _of_other_process(stem_pid, only_pids):
+            continue
         with open(csv_path, newline="") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
             is_long_format = "Counter_Name" in headers and "Counter_Value" in headers
 
             if is_long_format:
-                dispatches = _parse_counter_long(reader, strict=strict)
+                dispatches = _parse_counter_long(reader, strict=strict, source=csv_path)
             else:
-                dispatches = _parse_counter_wide(reader, strict=strict)
+                dispatches = _parse_counter_wide(reader, strict=strict, source=csv_path)
 
             for d in dispatches:
                 if not d.process_id or (
                     process_id_overrides and process_id_overrides.get(stem_pid) == d.process_id
                 ):
                     d.process_id = stem_pid
+                identity = (d.process_id, d.agent_id, d.queue_id, d.dispatch_id)
+                if strict and d.dispatch_id:
+                    if identity in dispatch_identities:
+                        raise ValueError(
+                            f"duplicate or conflicting PMC dispatch identity: {identity}"
+                        )
+                    dispatch_identities.add(identity)
                 key = (
                     d.process_id,
                     d.agent_id,
@@ -273,11 +315,13 @@ def _counter_value(value: str, *, strict: bool = False) -> float | None:
     return number
 
 
-def _parse_counter_long(reader: csv.DictReader, *, strict: bool = False) -> list[KernelDispatch]:
-    """Parse the long/melted format: one row per (dispatch, counter)."""
+def _parse_counter_long(
+    reader: csv.DictReader, *, strict: bool = False, source: str | Path = "<counter CSV>",
+) -> list[KernelDispatch]:
+    """Read one CSV row per dispatch and counter."""
     dispatch_map: dict[tuple[str, str, str, str, str, int, int], KernelDispatch] = {}
 
-    for row in reader:
+    for row, start, end, _ in dispatch_rows(reader, source, strict=strict):
         name = row.get("Kernel_Name", row.get("Name", ""))
         if not name:
             continue
@@ -286,11 +330,9 @@ def _parse_counter_long(reader: csv.DictReader, *, strict: bool = False) -> list
         dispatch_id = (
             row.get("Dispatch_Id") or row.get("Dispatch_ID") or ""
         ).strip()
-        correlation_id = (row.get("Correlation_Id") or "").strip()
+        correlation_id = (row.get("Correlation_Id") or row.get("Correlation_ID") or "").strip()
         agent_id = (row.get("Agent_Id") or row.get("Agent_ID") or "").strip()
         queue_id = (row.get("Queue_Id") or row.get("Queue_ID") or "").strip()
-        start = _safe_int(row.get("Start_Timestamp", "0"))
-        end = _safe_int(row.get("End_Timestamp", "0"))
         key = (
             pid,
             agent_id,
@@ -316,6 +358,8 @@ def _parse_counter_long(reader: csv.DictReader, *, strict: bool = False) -> list
             )
 
         dispatch = dispatch_map[key]
+        if strict and row.get("Kernel_Id", "") != dispatch.kernel_id:
+            raise ValueError(f"conflicting kernel IDs in PMC dispatch: {key}")
         if strict and (dispatch.start_ns != start or dispatch.end_ns != end):
             raise ValueError(f"conflicting timestamps in PMC dispatch: {key}")
         counter_name = row.get("Counter_Name", "")
@@ -329,19 +373,21 @@ def _parse_counter_long(reader: csv.DictReader, *, strict: bool = False) -> list
     return list(dispatch_map.values())
 
 
-def _parse_counter_wide(reader: csv.DictReader, *, strict: bool = False) -> list[KernelDispatch]:
-    """Parse the wide format: one row per dispatch with counter columns."""
+def _parse_counter_wide(
+    reader: csv.DictReader, *, strict: bool = False, source: str | Path = "<counter CSV>",
+) -> list[KernelDispatch]:
+    """Read one CSV row per dispatch with a column for each counter."""
     _skip_cols = {
         "Kernel_Name", "Name", "gpu-id", "queue-id", "process-id",
-        "Dispatch_ID", "Dispatch_Id", "Correlation_Id", "Agent_Id", "Agent_ID",
+        "Dispatch_ID", "Dispatch_Id", "Correlation_Id", "Correlation_ID", "Agent_Id", "Agent_ID",
         "Queue_Id", "Queue_ID", "Process_Id", "Process_ID", "Thread_Id",
         "Grid_Size", "Kernel_Id",
         "Workgroup_Size", "LDS_Block_Size", "Scratch_Size",
         "VGPR_Count", "Accum_VGPR_Count", "SGPR_Count",
-        "Start_Timestamp", "End_Timestamp",
+        "Start_Timestamp", "End_Timestamp", "BeginNs", "EndNs", "DurationNs",
     }
     dispatches = []
-    for row in reader:
+    for row, start, end, _ in dispatch_rows(reader, source, strict=strict):
         name = row.get("Kernel_Name", row.get("Name", ""))
         if not name:
             continue
@@ -353,8 +399,6 @@ def _parse_counter_wide(reader: csv.DictReader, *, strict: bool = False) -> list
             if fv is not None:
                 counters[k] = fv
 
-        start = _safe_int(row.get("Start_Timestamp", "0"))
-        end = _safe_int(row.get("End_Timestamp", "0"))
         dur = end - start if end > start else 0
 
         dispatches.append(KernelDispatch(
@@ -377,11 +421,10 @@ def _parse_counter_wide(reader: csv.DictReader, *, strict: bool = False) -> list
 
 _MFMA_COUNTER_MARK = "MFMA_MOPS"
 
-_MFMA_PRESENCE_MIN = 0.75  # min fraction of dispatches with nonzero MFMA
+_MFMA_PRESENCE_MIN = 0.75  # Minimum fraction of dispatches with nonzero MFMA counts.
 
 
 def _is_leaked_mfma(key: str, vals: list[float]) -> bool:
-    """True when ``key`` is an MFMA FLOP counter whose nonzero readings are sparse"""
     if _MFMA_COUNTER_MARK not in key or not vals:
         return False
     nonzero_ratio = sum(1 for v in vals if v > 0) / len(vals)
@@ -395,8 +438,9 @@ def _aggregate_one_rank(
     counter_list: list[dict[str, float]],
     grbm_pairs: list[tuple[float, int]],
     dispatch_pairs: list[tuple[dict[str, float], int]] | None = None,
+    additive: bool = False,
 ) -> RankAggregate:
-    """Aggregate one kernel's dispatches on a single rank using median across dispatches"""
+    """Use medians by default and arithmetic means for additive window counters."""
     total_dur = sum(durations) if durations else 0
     avg_dur = total_dur / len(durations) if durations else 0.0
 
@@ -407,12 +451,21 @@ def _aggregate_one_rank(
     total_ctrs: dict[str, float] = {}
     avg_ctrs: dict[str, float] = {}
     for k in all_keys:
-        vals = [cd.get(k, 0.0) for cd in counter_list]
+        if not additive:
+            vals = [cd.get(k, 0.0) for cd in counter_list]
+            total_ctrs[k] = sum(vals)
+            if _is_leaked_mfma(k, vals):
+                avg_ctrs[k] = 0.0
+            else:
+                avg_ctrs[k] = statistics.median(vals) if vals else 0.0
+            continue
+        vals = [cd[k] for cd in counter_list if k in cd]
+        if len(vals) != len(counter_list):
+            raise ValueError(f"incomplete hardware counter {k!r} for rank {rank_key}")
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError(f"nonfinite hardware counter {k!r} for rank {rank_key}")
         total_ctrs[k] = sum(vals)
-        if _is_leaked_mfma(k, vals):
-            avg_ctrs[k] = 0.0
-        else:
-            avg_ctrs[k] = statistics.median(vals) if vals else 0.0
+        avg_ctrs[k] = total_ctrs[k] / len(vals) if vals else 0.0
 
     n = max(len(durations), len(counter_list), 1)
     return RankAggregate(
@@ -432,7 +485,7 @@ def _combine_ranks(
     name: str, ranks: list[RankAggregate], shape_sig: str = "",
     variant_sig: str = "",
 ) -> AggregatedKernel:
-    """Combine per-rank aggregates into a per-rank-representative kernel."""
+    """Average rank-level measurements with equal weight per rank."""
 
     def mean(xs):
         return (sum(xs) / len(xs)) if xs else 0.0
@@ -512,12 +565,25 @@ def aggregate_by_kernel(
     trace_dispatches: list[KernelDispatch],
     counter_dispatches: list[KernelDispatch],
     shape_of: "callable | None" = None,
+    additive: bool = False,
 ) -> list[AggregatedKernel]:
-    """Group dispatches by (kernel, shape, variant, rank), then combine ranks."""
+    """Group by kernel, shape, variant and rank before combining ranks."""
     _sig = (lambda d: (shape_of(d) or "")) if shape_of else (lambda d: "")
 
     _variant_split = not trace_dispatches
     _variant = _variant_sig if _variant_split else (lambda d: "")
+
+    # Include the device in the rank key when a process uses multiple GPUs.
+    agents_by_pid: dict[str, set[str]] = defaultdict(set)
+    if additive:
+        for dispatch in [*trace_dispatches, *counter_dispatches]:
+            agents_by_pid[dispatch.process_id].add(dispatch.agent_id)
+
+    def owner(dispatch: KernelDispatch) -> str:
+        pid = dispatch.process_id
+        if len(agents_by_pid[pid]) > 1:
+            return f"{pid}@{dispatch.agent_id}"
+        return pid
 
     timing: dict[tuple[str, str, str, str], list[int]] = defaultdict(list)
     counters_by: dict[tuple[str, str, str, str], list[dict[str, float]]] = defaultdict(list)
@@ -527,14 +593,14 @@ def aggregate_by_kernel(
 
     for d in trace_dispatches:
         if d.duration_ns > 0:
-            key = (d.kernel_name, _sig(d), _variant(d), d.process_id)
+            key = (d.kernel_name, _sig(d), _variant(d), owner(d))
             timing[key].append(d.duration_ns)
             agent_of.setdefault(key, d.agent_id)
 
     trace_timed_keys = set(timing.keys())
 
     for d in counter_dispatches:
-        key = (d.kernel_name, _sig(d), _variant(d), d.process_id)
+        key = (d.kernel_name, _sig(d), _variant(d), owner(d))
         counters_by[key].append(d.counters)
         agent_of.setdefault(key, d.agent_id)
         if d.duration_ns > 0 and key not in trace_timed_keys:
@@ -556,6 +622,7 @@ def aggregate_by_kernel(
             counter_list=counters_by.get((name, sig, variant, rank_key), []),
             grbm_pairs=grbm_by.get((name, sig, variant, rank_key), []),
             dispatch_pairs=disp_by.get((name, sig, variant, rank_key), []),
+            additive=additive,
         )
         per_kernel_ranks[(name, sig, variant)].append(ra)
 
@@ -581,7 +648,6 @@ def aggregate_by_kernel(
 def parse_shape_ranges(
     output_dir: str, *, process_id_overrides: dict[str, str] | None = None,
 ) -> list[ShapeMarker]:
-    """Read per-launch shape markers."""
     ranges: list[ShapeMarker] = []
     for f in _find_all_csvs(output_dir, "*marker_api_trace.csv"):
         stem_pid = f.name.split("_", 1)[0]
@@ -594,7 +660,7 @@ def parse_shape_ranges(
                     if not name.startswith("pl_shape_"):
                         continue
                     body = name[len("pl_shape_"):]
-                    # Kernel names may contain "__"; split at the last one.
+                    # Kernel names may contain "__". Split at the final separator.
                     stem, sep, sig = body.rpartition("__")
                     if not sep:
                         stem, sig = "", body
@@ -618,7 +684,6 @@ def parse_shape_ranges(
 def parse_graph_shape_ranges(
     output_dir: str, *, process_id_overrides: dict[str, str] | None = None,
 ) -> list[GraphShapeMarker]:
-    """Read exact graph-node shape markers."""
     markers: list[GraphShapeMarker] = []
     prefix = "pl_graph_shape_"
     for path in _find_all_csvs(output_dir, "*marker_api_trace.csv"):
@@ -651,57 +716,6 @@ def parse_graph_shape_ranges(
     return markers
 
 
-def _build_shape_lookup(
-    shape_ranges: list[tuple[str, str, int, int]],
-) -> "callable":
-    """Time-window ``start_ns -> sig`` lookup."""
-    ordered = sorted(shape_ranges, key=lambda r: (r[2], r[3]))
-
-    def lookup(d: KernelDispatch) -> str:
-        sig = ""
-        width = None
-        for _stem, s, start, end in ordered:
-            if start <= d.start_ns <= end:
-                w = end - start
-                if width is None or w < width:
-                    sig, width = s, w
-        return sig
-
-    return lookup
-
-
-def _attribute_shape_sigs(
-    trace_dispatches: list[KernelDispatch],
-    counter_dispatches: list[KernelDispatch],
-    shape_markers: list[tuple[str, str, int, int]],
-    region_ranges: list[tuple[str, int, int]],
-) -> dict[int, str]:
-    """Attribute legacy markers through the combined ownership path."""
-    return _attribute_combined_shape_sigs(
-        trace_dispatches,
-        counter_dispatches,
-        shape_markers,
-        [],
-        region_ranges,
-    )
-
-
-def _attribute_graph_shape_sigs(
-    trace_dispatches: list[KernelDispatch],
-    counter_dispatches: list[KernelDispatch],
-    graph_markers: list[GraphShapeMarker],
-    region_ranges: list[tuple[str, int, int]],
-) -> dict[int, str]:
-    """Attribute exact graph markers through the combined ownership path."""
-    return _attribute_combined_shape_sigs(
-        trace_dispatches,
-        counter_dispatches,
-        [],
-        graph_markers,
-        region_ranges,
-    )
-
-
 def _attribute_combined_shape_sigs(
     trace_dispatches: list[KernelDispatch],
     counter_dispatches: list[KernelDispatch],
@@ -710,7 +724,7 @@ def _attribute_combined_shape_sigs(
     region_ranges: list[tuple[str, int, int]],
     sample_iteration_ids: list[int] | tuple[int, ...] | None = None,
 ) -> dict[int, str]:
-    """Attribute legacy and exact-node markers in one launch-order stream."""
+    """Pair markers in launch order only when counts match and queue ordering is unambiguous."""
     from profilelens.profile.dtype_detect import _flydsl_stem
 
     sig_of: dict[int, str] = {}
@@ -751,17 +765,17 @@ def _attribute_combined_shape_sigs(
     if not seq:
         return sig_of
 
-    legacy_stems = {owner[2] for owner in seq if owner[0] == "L"}
+    direct_stems = {owner[2] for owner in seq if owner[0] == "L"}
 
     def _owners_of(dispatch: KernelDispatch) -> list[tuple]:
         found: list[tuple] = []
         name = dispatch.kernel_name
         stem = ""
-        if name in legacy_stems:
+        if name in direct_stems:
             stem = name
         else:
             normalized = _flydsl_stem(name)
-            if normalized in legacy_stems:
+            if normalized in direct_stems:
                 stem = normalized or ""
         if stem:
             process_owner = ("L", dispatch.process_id, stem)
@@ -813,7 +827,6 @@ def _attribute_combined_shape_sigs(
     sampled_ids = sorted({i for i in (sample_iteration_ids or ()) if i > 0})
 
     def _align(dispatches: list[KernelDispatch], *, sampled: bool = False) -> None:
-        """Align dispatches to markers, failing closed on count mismatch."""
         by_owner: dict[tuple, list[KernelDispatch]] = defaultdict(list)
         for dispatch in dispatches:
             owners = _owners_of(dispatch)
@@ -840,8 +853,8 @@ def _attribute_combined_shape_sigs(
             aligned_sequence = sequence
             if sampled and sampled_ids:
                 kernel_ids = {d.kernel_id for d in profiled if d.kernel_id}
-                distinct_shapes = {sig for _push, sig in sequence}
                 if len(kernel_ids) > 1:
+                    distinct_shapes = {entry[1] for entry in sequence}
                     if len(distinct_shapes) != 1:
                         continue
                     sig = next(iter(distinct_shapes))
@@ -851,20 +864,18 @@ def _attribute_combined_shape_sigs(
                 aligned_sequence = [
                     sequence[i - 1] for i in sampled_ids if i <= len(sequence)
                 ]
-                if len(profiled) != len(aligned_sequence):
-                    continue
-            elif len(profiled) != len(aligned_sequence):
+            if len(profiled) != len(aligned_sequence):
                 continue
             lanes = {
                 (dispatch.process_id, dispatch.agent_id, dispatch.queue_id)
                 for dispatch in profiled
                 if (dispatch.process_id or dispatch.agent_id or dispatch.queue_id)
             }
-            distinct_shapes = {sig for _push, sig in aligned_sequence}
+            distinct_shapes = {entry[1] for entry in aligned_sequence}
             if len(lanes) > 1 and len(distinct_shapes) > 1:
                 continue
-            for dispatch, (_push, sig) in zip(profiled, aligned_sequence):
-                sig_of[id(dispatch)] = sig
+            for dispatch, entry in zip(profiled, aligned_sequence):
+                sig_of[id(dispatch)] = entry[1]
 
     _align(trace_dispatches)
 
@@ -936,9 +947,28 @@ def _attribute_combined_shape_sigs(
     return sig_of
 
 
-def _drop_unattributed_when_split(
-    aggs: list[AggregatedKernel],
-) -> list[AggregatedKernel]:
+def _profile_rows(
+    output_dir, sample_iteration_ids, ranges=None, *, process_id=None, process_id_overrides=None,
+):
+    trace = parse_kernel_trace(output_dir, process_id_overrides=process_id_overrides)
+    counters = parse_counter_collection(output_dir, process_id_overrides=process_id_overrides)
+    if process_id is not None:
+        trace = [d for d in trace if d.process_id == str(process_id)]
+        counters = [d for d in counters if d.process_id == str(process_id)]
+    markers = parse_shape_ranges(output_dir, process_id_overrides=process_id_overrides)
+    graphs = parse_graph_shape_ranges(output_dir, process_id_overrides=process_id_overrides)
+    if not markers and not graphs:
+        return trace, counters, None
+    if ranges is None:
+        ranges = parse_marker_ranges(output_dir, process_id_overrides=process_id_overrides)
+    signatures = _attribute_combined_shape_sigs(
+        trace, counters, markers, graphs, ranges, sample_iteration_ids=sample_iteration_ids,
+    )
+    return trace, counters, lambda d: signatures.get(id(d), "")
+
+
+def _profile_total(trace, counters, shape_of) -> list[AggregatedKernel]:
+    aggs = aggregate_by_kernel(trace, counters, shape_of=shape_of)
     split_names = {a.kernel_name for a in aggs if a.shape_sig}
     return [a for a in aggs if a.shape_sig or a.kernel_name not in split_names]
 
@@ -947,21 +977,28 @@ def parse_and_aggregate(
     output_dir: str,
     sample_iteration_ids: list[int] | tuple[int, ...] | None = None,
 ) -> list[AggregatedKernel]:
-    """Parse all CSV files and return aggregated kernel data."""
-    trace = parse_kernel_trace(output_dir)
-    counters = parse_counter_collection(output_dir)
-    markers = parse_shape_ranges(output_dir)
-    graph_markers = parse_graph_shape_ranges(output_dir)
-    shape_of = None
-    if markers or graph_markers:
-        regions = parse_marker_ranges(output_dir)
-        sig_of = _attribute_combined_shape_sigs(
-            trace, counters, markers, graph_markers, regions,
-            sample_iteration_ids=sample_iteration_ids,
-        )
-        shape_of = lambda d: sig_of.get(id(d), "")  # noqa: E731
-    aggs = aggregate_by_kernel(trace, counters, shape_of=shape_of)
-    return _drop_unattributed_when_split(aggs)
+    return _profile_total(*_profile_rows(output_dir, sample_iteration_ids))
+
+
+def parse_profile_views(
+    output_dir: str,
+    sample_iteration_ids: list[int] | tuple[int, ...] | None = None,
+) -> tuple[list[AggregatedKernel], dict[str, list[AggregatedKernel]]]:
+    """Share dispatches and shapes between the full profile and per-region summaries."""
+    ranges = parse_marker_ranges(output_dir)
+    rows = _profile_rows(output_dir, sample_iteration_ids, ranges)
+    return _profile_total(*rows), _profile_regions(ranges, *rows) if ranges else {}
+
+
+def attribute_window_shapes(
+    trace: list[KernelDispatch],
+    counters: list[KernelDispatch],
+    *,
+    markers: list[ShapeMarker] | None = None,
+    graph_markers: list[GraphShapeMarker] | None = None,
+    regions: list[RegionMarker] | None = None,
+) -> dict[int, str]:
+    return _attribute_combined_shape_sigs(trace, counters, markers or [], graph_markers or [], regions or [])
 
 
 def aggregate_window_dispatches(
@@ -971,47 +1008,60 @@ def aggregate_window_dispatches(
     markers: list[ShapeMarker] | None = None,
     graph_markers: list[GraphShapeMarker] | None = None,
     regions: list[RegionMarker] | None = None,
+    shape_of: "callable | None" = None,
 ) -> list[AggregatedKernel]:
-    """Aggregate an already validated window without reloading the capture CSVs."""
-    shape_of = None
-    if markers or graph_markers:
-        signatures = _attribute_combined_shape_sigs(
-            trace, counters, markers or [], graph_markers or [], regions or [],
+    """Aggregate a validated window, keeping unmarked launches in their own row."""
+    if shape_of is None:
+        signatures = attribute_window_shapes(
+            trace, counters, markers=markers, graph_markers=graph_markers, regions=regions,
         )
         shape_of = lambda dispatch: signatures.get(id(dispatch), "")  # noqa: E731
-    return _drop_unattributed_when_split(
-        aggregate_by_kernel(trace, counters, shape_of=shape_of),
-    )
+    return aggregate_by_kernel(trace, counters, shape_of=shape_of, additive=True)
+
+
+def marker_rows(path: Path, stem_pid: str, *, strict: bool, rejected=None):
+    """Decode ranges and control rows once. An invalid control timestamp never hides a later resume."""
+    with open(path, newline="", encoding="utf-8") as stream:
+        reader = csv.DictReader(stream)
+        for row in reader:
+            name = (row.get("Function") or "").strip()
+            if name in ("roctxProfilerResume", "roctxProfilerPause"):
+                timestamps = [int(text) if re.fullmatch(r"\+?[0-9]+", text := str(row.get(key) or "").strip())
+                              else None for key in ("Start_Timestamp", "End_Timestamp")]
+                yield name, timestamps[0], timestamps[1], _csv_pid(row, stem_pid)
+            elif name.startswith("pl_region_"):
+                pid = _csv_pid(row, stem_pid)
+                try:
+                    if strict:
+                        start, end = _timestamp_pair(row, strict=True, source=path if rejected is None else path.name,
+                                                     line=reader.line_num)
+                    else:
+                        start, end = int(row["Start_Timestamp"]), int(row["End_Timestamp"])
+                except (KeyError, TypeError, ValueError) as error:
+                    if strict and rejected is None:
+                        raise
+                    if rejected is not None:
+                        rejected(pid, error)
+                    continue
+                yield name, start, end, pid
 
 
 def parse_marker_ranges(
     output_dir: str, *, process_id_overrides: dict[str, str] | None = None,
+    strict: bool = False,
 ) -> list[RegionMarker]:
-    """Read the shim's per-scenario roctx ranges"""
-    ranges: list[RegionMarker] = []
-    for f in _find_all_csvs(output_dir, "*marker_api_trace.csv"):
-        stem_pid = f.name.split("_", 1)[0]
-        if not stem_pid.isdigit():
-            stem_pid = ""
+    ranges = []
+    for path in _find_all_csvs(output_dir, "*marker_api_trace.csv"):
+        stem = path.name.split("_", 1)[0]
+        pid = stem if stem.isdigit() else ""
         try:
-            with open(f, newline="") as fh:
-                for row in csv.DictReader(fh):
-                    name = (row.get("Function") or "").strip()
-                    if not name.startswith("pl_region_"):
-                        continue
-                    try:
-                        s = int(row["Start_Timestamp"])
-                        e = int(row["End_Timestamp"])
-                    except (KeyError, ValueError):
-                        continue
-                    ranges.append(RegionMarker(
-                        name,
-                        s,
-                        e,
-                        process_id=_csv_pid(row, stem_pid, process_id_overrides),
-                    ))
+            for name, start, end, stated in marker_rows(path, pid, strict=strict):
+                if name.startswith("pl_region_"):
+                    owner = _csv_pid({"Process_Id": stated}, pid, process_id_overrides)
+                    ranges.append(RegionMarker(name, start, end, process_id=owner))
         except OSError:
-            continue
+            if strict:
+                raise
     return ranges
 
 
@@ -1022,26 +1072,18 @@ def parse_and_aggregate_regions(
     process_id: str | None = None,
     process_id_overrides: dict[str, str] | None = None,
 ) -> dict[str, list[AggregatedKernel]]:
-    """Aggregate kernels per scenario range (``pl_region_<N>``)"""
+    """Aggregate each named profiling region separately."""
     ranges = parse_marker_ranges(output_dir, process_id_overrides=process_id_overrides)
-    if not ranges:
-        return {}
-    trace = parse_kernel_trace(output_dir, process_id_overrides=process_id_overrides)
-    counters = parse_counter_collection(output_dir, process_id_overrides=process_id_overrides)
     if process_id is not None:
         ranges = [r for r in ranges if r.process_id == str(process_id)]
-        trace = [d for d in trace if d.process_id == str(process_id)]
-        counters = [d for d in counters if d.process_id == str(process_id)]
-    markers = parse_shape_ranges(output_dir, process_id_overrides=process_id_overrides)
-    graph_markers = parse_graph_shape_ranges(output_dir, process_id_overrides=process_id_overrides)
-    shape_of = None
-    if markers or graph_markers:
-        sig_of = _attribute_combined_shape_sigs(
-            trace, counters, markers, graph_markers, ranges,
-            sample_iteration_ids=sample_iteration_ids,
-        )
-        shape_of = lambda d: sig_of.get(id(d), "")  # noqa: E731
+    if not ranges:
+        return {}
+    rows = _profile_rows(output_dir, sample_iteration_ids, ranges, process_id=process_id,
+                         process_id_overrides=process_id_overrides)
+    return _profile_regions(ranges, *rows)
 
+
+def _profile_regions(ranges, trace, counters, shape_of) -> dict[str, list[AggregatedKernel]]:
     def _region_of(start_ns: int, process_id: str = "") -> "str | None":
         for region in ranges:
             name, s, e = region
@@ -1063,10 +1105,157 @@ def parse_and_aggregate_regions(
         if r is not None:
             cd_by[r].append(d)
 
-    out: dict[str, list[AggregatedKernel]] = {}
-    for rname in sorted(set(td_by) | set(cd_by)):
-        aggs = aggregate_by_kernel(
-            td_by.get(rname, []), cd_by.get(rname, []), shape_of=shape_of,
-        )
-        out[rname] = _drop_unattributed_when_split(aggs)
-    return out
+    return {name: _profile_total(td_by[name], cd_by[name], shape_of)
+            for name in sorted(set(td_by) | set(cd_by))}
+
+
+@dataclass
+class _StandaloneRegion:
+    name: str
+    start: int
+    end: int
+    native: list[KernelDispatch] = field(default_factory=list)
+    markers: list[ShapeMarker] = field(default_factory=list)
+    graphs: list[GraphShapeMarker] = field(default_factory=list)
+
+
+def _standalone_ranges(output_dir: str) -> tuple[dict[str, list[_StandaloneRegion]], dict[str, str]]:
+    """Index completed ROCTx ranges separately for each worker and scheduled cycle."""
+    from profilelens.profile.capture import _audit_payloads, _fork_pid_overrides
+
+    root = Path(output_dir)
+    ranges = parse_marker_ranges(output_dir, strict=True)
+    if not ranges:
+        raise ValueError("no completed pl_region_* ranges in the ROCTx marker trace")
+
+    # Only map a cached parent PID when both the audit and CSVs identify the same ancestor.
+    audited = set()
+    for audit in _audit_payloads(root / ".profilelens_audit"):
+        pid = str(audit.get("pid"))
+        for region in audit.get("roi_regions") or ():
+            # A forked child may inherit its parent's in-memory audit.
+            if not region.get("opened") or str(region.get("pid", pid)) != pid:
+                continue
+            if region.get("closed_unix_ns") is None or region.get("closed_on_opening_thread") is False:
+                raise ValueError(f"unclosed profiler region in worker {pid}")
+            audited.add((pid, region.get("name")))
+    overrides = {}
+    for pid in {pid for pid, _ in audited} - {region.process_id for region in ranges}:
+        if pid.isdecimal() and any(root.rglob(f"{pid}_marker_api_trace.csv")):
+            overrides.update(_fork_pid_overrides(root, pid, None))
+    if overrides:
+        ranges = parse_marker_ranges(output_dir, strict=True, process_id_overrides=overrides)
+
+    workers = defaultdict(list)
+    seen = set()
+    for marker in sorted(ranges, key=lambda item: item[1]):
+        pid, name = marker.process_id, marker[0]
+        if not pid.isdecimal() or int(pid) <= 0:
+            raise ValueError(f"{name} has no worker PID")
+        if not re.fullmatch(r"pl_region_[0-9]+", name):
+            raise ValueError(f"invalid standalone region name {name!r}")
+        if (pid, name) in seen:
+            raise ValueError(f"duplicate region {name} for worker {pid}")
+        if workers[pid] and marker[1] < workers[pid][-1].end:
+            raise ValueError(f"overlapping regions for worker {pid}")
+        seen.add((pid, name))
+        workers[pid].append(_StandaloneRegion(*marker))
+    missing = audited - seen
+    if missing:
+        raise ValueError(f"no completed ROCTx marker for audited region {next(iter(missing))}")
+    return workers, overrides
+
+
+def parse_standalone_regions(
+    output_dir: str, *, kernel_names: tuple[str, ...], counters: tuple[str, ...],
+    sample_iteration_ids: tuple[int, ...] | None = None,
+) -> tuple[list[AggregatedKernel], dict[str, list[AggregatedKernel]]]:
+    """Bind counters to native dispatches by worker and cycle, respecting any requested sampling."""
+    from profilelens.profile.capture import _dispatch_identity, _unique_dispatches
+    from profilelens.profile.kernel_names import boundary_kernel_name
+
+    workers, overrides = _standalone_ranges(output_dir)
+    options = {"process_id_overrides": overrides, "only_pids": set(workers), "strict": True}
+    required = set(counters)
+    names = {name: boundary_kernel_name(name) for name in kernel_names}
+    wanted = set(names.values())
+
+    def owner(pid: str, start: int, end: int, *, dispatch: bool = False) -> _StandaloneRegion | None:
+        if end < start:
+            return None
+        regions = workers.get(pid, ())
+        pos = bisect_right(regions, start, key=lambda region: region.start)
+        if pos and start < regions[pos - 1].end:
+            if end <= regions[pos - 1].end:
+                return regions[pos - 1]
+        elif pos == len(regions) or end <= regions[pos].start:
+            return None
+        if dispatch:
+            raise ValueError(f"dispatch crosses a closed ROCTx boundary in worker {pid}")
+        return None
+
+    def selected(row: KernelDispatch) -> _StandaloneRegion | None:
+        if row.kernel_name not in names:
+            names[row.kernel_name] = boundary_kernel_name(row.kernel_name)
+        row.kernel_name = names[row.kernel_name]
+        if row.kernel_name in wanted:
+            return owner(row.process_id, row.start_ns, row.end_ns, dispatch=True)
+        return None
+
+    native = []
+    for row in parse_kernel_trace(output_dir, **options):
+        region = selected(row)
+        if region is not None:
+            region.native.append(row)
+            native.append(row)
+    if not native:
+        raise ValueError("no selected native GPU dispatch inside a completed ROCTx region")
+    by_id = _unique_dispatches(native, "native")
+    for row in parse_counter_collection(output_dir, **options):
+        if selected(row) is None:
+            continue
+        key = _dispatch_identity(row)
+        traced = by_id.get(key)
+        if (traced is None or row.kernel_name != traced.kernel_name
+                or (row.start_ns, row.end_ns) != (traced.start_ns, traced.end_ns)
+                or (row.kernel_id and traced.kernel_id and row.kernel_id != traced.kernel_id)):
+            raise ValueError(f"PMC dispatch does not match the native kernel and timestamps: {key}")
+        missing = required - row.counters.keys()
+        if missing:
+            raise ValueError(f"dispatch {key} lacks requested counters: {', '.join(sorted(missing))}")
+        if row.counters.get("GRBM_COUNT", 1) <= 0 or any(value < 0 for value in row.counters.values()):
+            raise ValueError(f"invalid counter vector for dispatch {key}")
+        traced.counters = row.counters
+    if not sample_iteration_ids:
+        for key, row in by_id.items():
+            if not row.counters:
+                raise ValueError(f"missing counters for selected dispatch {key} ({row.kernel_name})")
+    del by_id
+
+    # Markers lack dispatch IDs, so align them within one worker and cycle.
+    for marker in parse_shape_ranges(output_dir, process_id_overrides=overrides):
+        region = owner(marker.process_id, marker[2], marker[3])
+        if region is not None:
+            region.markers.append(marker)
+    for graph in parse_graph_shape_ranges(output_dir, process_id_overrides=overrides):
+        region = owner(graph.process_id, graph.start_ns, graph.end_ns)
+        if region is not None:
+            region.graphs.append(graph)
+    shapes = {}
+    cycles = defaultdict(list)
+    for pid, regions in workers.items():
+        for region in regions:
+            if region.native:
+                bounds = RegionMarker(region.name, region.start, region.end, pid)
+                shapes.update(attribute_window_shapes(region.native, [], markers=region.markers,
+                                                       graph_markers=region.graphs, regions=[bounds]))
+                cycles[region.name].extend(region.native)
+
+    def aggregate(rows: list[KernelDispatch]) -> list[AggregatedKernel]:
+        return aggregate_by_kernel(rows, [row for row in rows if row.counters],
+                                   shape_of=lambda row: shapes.get(id(row), ""))
+
+    overall = aggregate(native)
+    if len(cycles) == 1:
+        return overall, {next(iter(cycles)): overall}
+    return overall, {name: aggregate(rows) for name, rows in sorted(cycles.items())}

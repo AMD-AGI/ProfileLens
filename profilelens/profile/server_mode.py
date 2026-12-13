@@ -1,7 +1,7 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Auto-detect and orchestrate server-style workloads under rocprofv3."""
+"""Find server launches in shell scripts and wrap them with rocprofv3."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import os
 import re
 import shlex
 import stat
-from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -21,12 +20,6 @@ _SERVER_PATTERNS: list[tuple[str, str]] = [
     (_CMD_POS + r"python3?\s+-m\s+vllm\.entrypoints\b", "python-vllm"),
 ]
 
-
-@dataclass(frozen=True)
-class ServerInfo:
-
-    cmd_name: str
-    script_path: str
 
 _MAX_DEPTH = 3
 
@@ -40,7 +33,7 @@ _ASSIGN_RE = re.compile(
 
 _SOURCE_RE = re.compile(r"""^\s*(?:source|\.)\s+("?)([^\s"';|&#]+)\1""")
 
-# $name, ${name} and ${name:...}, including positional ${1}.
+# Match shell variable expansions, including positional arguments.
 _VAR_RE = re.compile(r"\$\{(\w+)(?:[:#%/^,!][^}]*)?\}|\$(\w+)")
 
 
@@ -99,8 +92,8 @@ def _scan_script(
     seed_vars: dict[str, str],
     visited: set[Path],
     depth: int,
-) -> ServerInfo | None:
-    """Look for a server launch in ``path``, then in the scripts it reaches."""
+) -> str | None:
+    """Follow sourced scripts to locate the server command."""
     try:
         resolved = path.resolve()
     except OSError:
@@ -123,7 +116,7 @@ def _scan_script(
     for stripped in lines:
         for pat, name in _SERVER_PATTERNS:
             if re.search(pat, stripped):
-                return ServerInfo(cmd_name=name, script_path=str(resolved))
+                return name
 
     if depth == _MAX_DEPTH:
         return None
@@ -170,8 +163,8 @@ def _scan_script(
     return None
 
 
-def detect_server(user_command: list[str]) -> ServerInfo | None:
-    """Detect a server launch by following the launcher script chain."""
+def detect_server(user_command: list[str]) -> str | None:
+    """Detect the serving framework through nested launcher scripts."""
     if not user_command:
         return None
 
@@ -189,7 +182,6 @@ def detect_server(user_command: list[str]) -> ServerInfo | None:
         return None
 
     seed = {k: v for k, v in os.environ.items() if v and "\n" not in v}
-    # Seed $1.. with the script's own arguments.
     args = user_command[2:] if os.path.basename(user_command[0]) in {"bash", "sh"} \
         else user_command[1:]
     for i, arg in enumerate(args, start=1):
@@ -205,7 +197,7 @@ def detect_server(user_command: list[str]) -> ServerInfo | None:
 
 
 def build_wrapper_script(
-    info: ServerInfo,
+    server: str,
     rocprofv3_cmd: list[str],
     wrapper_path: Path,
     original_command: list[str],
@@ -214,13 +206,13 @@ def build_wrapper_script(
     if not rocprofv3_cmd:
         raise ValueError("rocprofv3_cmd must include the rocprofv3 binary and its arguments")
 
-    rocp_quoted = " ".join(shlex.quote(a) for a in rocprofv3_cmd)
-    user_cmd_quoted = " ".join(shlex.quote(a) for a in original_command)
+    rocp_quoted = shlex.join(rocprofv3_cmd)
+    user_cmd_quoted = shlex.join(original_command)
 
-    if info.cmd_name == "vllm":
+    if server == "vllm":
         intercept_block = f"""vllm() {{
     local _vllm_bin
-    _vllm_bin=$(command -v vllm 2>/dev/null)
+    _vllm_bin=$(type -P vllm 2>/dev/null)
     if [ -z "$_vllm_bin" ]; then
         echo "[profilelens] vllm not found on PATH" >&2
         return 127
@@ -230,15 +222,15 @@ def build_wrapper_script(
         echo "[profilelens] intercepting 'vllm serve' with rocprofv3" >&2
         exec {rocp_quoted} -- "$_vllm_bin" serve "$@"
     else
-        exec "$_vllm_bin" "$@"
+        "$_vllm_bin" "$@"
     fi
 }}
 export -f vllm
 """
-    elif info.cmd_name == "tritonserver":
+    elif server == "tritonserver":
         intercept_block = f"""tritonserver() {{
     local _bin
-    _bin=$(command -v tritonserver 2>/dev/null)
+    _bin=$(type -P tritonserver 2>/dev/null)
     if [ -z "$_bin" ]; then
         echo "[profilelens] tritonserver not found on PATH" >&2
         return 127
@@ -248,29 +240,23 @@ export -f vllm
 }}
 export -f tritonserver
 """
-    elif info.cmd_name == "python-vllm":
+    elif server == "python-vllm":
         intercept_block = f"""python_vllm_intercept() {{
-    echo "[profilelens] intercepting 'python -m vllm.entrypoints' with rocprofv3" >&2
-    exec {rocp_quoted} -- python3 "$@"
-}}
-python() {{
-    if [ "${{1-}}" = "-m" ] && [ "${{2-}}" = "vllm.entrypoints.openai.api_server" ]; then
-        python_vllm_intercept "$@"
-    else
-        exec /usr/bin/env python "$@"
+    local _bin
+    _bin=$(type -P "$1") || return 127
+    shift
+    if [[ "${{1-}}" == "-m" && "${{2-}}" == vllm.entrypoints.* ]]; then
+        echo "[profilelens] intercepting vLLM with rocprofv3" >&2
+        exec {rocp_quoted} -- "$_bin" "$@"
     fi
+    "$_bin" "$@"
 }}
-python3() {{
-    if [ "${{1-}}" = "-m" ] && [ "${{2-}}" = "vllm.entrypoints.openai.api_server" ]; then
-        python_vllm_intercept "$@"
-    else
-        exec /usr/bin/env python3 "$@"
-    fi
-}}
-export -f python python3
+python() {{ python_vllm_intercept python "$@"; }}
+python3() {{ python_vllm_intercept python3 "$@"; }}
+export -f python_vllm_intercept python python3
 """
     else:  # pragma: no cover
-        raise ValueError(f"unsupported server type: {info.cmd_name}")
+        raise ValueError(f"unsupported server type: {server}")
 
     prelude = f"""#!/usr/bin/env bash
 # profilelens server-mode wrapper — auto-generated.

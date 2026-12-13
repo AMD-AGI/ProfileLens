@@ -1,18 +1,18 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Data types for ProfileLens."""
+"""Shared trace, counter and roofline result types."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import Any
 
 
 @dataclass(frozen=True)
 class TraceInfo:
-    """Metadata about a loaded trace file."""
-
     path: str
     tables: tuple[str, ...] = ()
     row_count: int = 0
@@ -20,8 +20,6 @@ class TraceInfo:
 
 @dataclass(frozen=True)
 class QueryResult:
-    """Result of a single SQL query against a trace."""
-
     sql: str
     label: str
     rows: tuple[dict[str, Any], ...] = ()
@@ -31,12 +29,12 @@ class QueryResult:
 
 @dataclass(frozen=True)
 class KernelProfile:
-    """HW-counter-derived metrics for a single kernel."""
+    """Per-kernel metrics from hardware counters."""
 
     kernel_name: str
-    dispatch_count: int
-    avg_duration_us: float
-    total_duration_us: float
+    dispatch_count: int | None
+    avg_duration_us: float | None
+    total_duration_us: float | None
     detected_dtype: str
     mfma_flops: float | None
     valu_flops: float | None
@@ -70,7 +68,6 @@ class KernelProfile:
     stall_source: str = "unavailable"
     dominant_stall: str = "N/A"
     raw_counters: dict[str, Any] = field(default_factory=dict)
-    gap_hints: tuple[str, ...] = ()
     dtype_source: str = "global"
     shape_sig: str = ""
     variant_label: str = ""
@@ -79,29 +76,65 @@ class KernelProfile:
     mfma_flops_by_family: dict[str, float] = field(default_factory=dict)
     mfma_fraction_by_family: dict[str, float] = field(default_factory=dict)
     hbm_bytes_by_kind: dict[str, float] = field(default_factory=dict)
+    # Two-pass rates use original trace time.
+    rate_timing_source: str | None = "counter_run"
+    classification_basis: str | None = None
+    bw_util_exceeds_reference: bool = False
+    missing_families: tuple[str, ...] = ()
+    # Operand evidence before refinement by measured MFMA counts.
+    dtype_evidence: str = ""
+    mfma_roof_tflops: float | None = None
+    mfma_roof_weights: dict[str, float] = field(default_factory=dict)
+    calibration_warnings: tuple[str, ...] = ()
+    counter_dispatch_count: int | None = None
+    timing_issue: str | None = None
 
 
 @dataclass(frozen=True)
 class RooflinePeaks:
-    """Empirical or theoretical peak performance for a GPU."""
+    """Measured GPU bandwidth and compute ceilings."""
 
     gpu_model: str
     detected_dtype: str
     peak_bw_tbps: dict[str, float] = field(default_factory=dict)
     peak_compute_tflops: dict[str, float] = field(default_factory=dict)
     ridge_point: float = 0.0
+    mfma_source: str | None = None  # Source column in the rocprof-compute CSV
+
+    def __post_init__(self) -> None:
+        for name in ("gpu_model", "detected_dtype"):
+            label = getattr(self, name)
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError(f"{name} must be a nonempty string")
+
+        def validate_value(name: str, value: Any) -> None:
+            try:
+                valid = (isinstance(value, Real) and not isinstance(value, bool)
+                         and math.isfinite(value) and value >= 0)
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError(f"{name} must be a finite nonnegative number")
+
+        for name in ("peak_bw_tbps", "peak_compute_tflops"):
+            peaks = getattr(self, name)
+            if not isinstance(peaks, dict):
+                raise ValueError(f"{name} must be a mapping of named peaks")
+            for key, value in peaks.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(f"{name} requires nonempty string keys")
+                validate_value(f"{name}[{key!r}]", value)
+        validate_value("ridge_point", self.ridge_point)
 
 
 @dataclass(frozen=True)
 class ProfilingResult:
-    """Complete result of a profiling run."""
-
     gpu_arch: str
     gpu_model: str
     detected_dtype: str
     kernels: tuple[KernelProfile, ...] = ()
     roofline_peaks: RooflinePeaks | None = None
-    counter_set_name: str = "auto"
+    counter_set_name: str = "unknown"
     output_dir: str = ""
     profiling_duration_s: float = 0.0
     kernel_cv: dict[str, Any] = field(default_factory=dict)
@@ -117,3 +150,7 @@ class ProfilingResult:
     counter_dtype_hints: tuple[str, ...] = ()
     counter_dtypes: tuple[str, ...] = ()
     unresolved_kernels: tuple[str, ...] = ()
+    counter_selection: str | None = None
+    counter_aggregation: str = "median_per_rank_with_sparse_mfma_filter"
+    trace_warning: str = ""
+    graph_inputs: dict[str, list[dict]] = field(default_factory=dict)

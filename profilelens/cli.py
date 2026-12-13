@@ -5,10 +5,15 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from dataclasses import replace
 import json
 import math
 import os
+import sys
+import time
 from enum import Enum
+from functools import wraps
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +33,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+stderr_console = Console(stderr=True)
 
 
 class OutputFormat(str, Enum):
@@ -36,41 +42,63 @@ class OutputFormat(str, Enum):
     markdown = "markdown"
 
 
-def _validate_trace(path: str) -> TraceProc:
-    """Open a trace file, exit with a clear message on failure."""
+def _input_errors(function):
+    """Report invalid inputs without a traceback."""
+
+    @wraps(function)
+    def checked(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except (ValueError, OSError) as exc:
+            stderr_console.print(f"Error: {exc}", style="bold red", markup=False, soft_wrap=True)
+            raise typer.Exit(1) from exc
+
+    return checked
+
+
+def _read_json(path: Path, schema: str):
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"{path}: invalid {schema} JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+        ) from exc
+
+
+def _validate_trace(path: str, *, strict: bool = True) -> TraceProc:
     p = Path(path)
     if not p.exists():
         console.print(f"[bold red]Error:[/] trace file not found: {path}")
         raise typer.Exit(1)
     try:
-        return TraceProc(str(p))
+        return TraceProc(str(p), strict_gzip=strict)
     except Exception as exc:
         console.print(f"[bold red]Error:[/] failed to open trace: {exc}")
         raise typer.Exit(1) from exc
 
 
+def _run_queries(lens: TraceProc, queries):
+    for query in queries:
+        started = time.monotonic()
+        result, _ = lens.query(query.sql, label=query.label)
+        elapsed = time.monotonic() - started
+        error = f" ERROR: {result.error}" if result.error else ""
+        console.print(f"    {query.label}: {len(result.rows or ())} rows ({elapsed:.1f}s){error}",
+                      style="dim", markup=False)
+        yield query, result
+
+
 def _run_prebuilt(lens: TraceProc) -> list[QueryResult]:
-    """Execute pre-built SQL queries and build derived tables in Python."""
-    import time as _time
-    from profilelens.trace.queries import (
-        build_category_summary, build_cpu_op_gpu_time, build_shape_breakdowns,
-    )
+    from profilelens.trace.queries import build_category_summary, build_cpu_op_gpu_time, build_shape_breakdowns
 
-    visible_results: list[QueryResult] = []
-    internal: dict[str, QueryResult] = {}
+    visible_results = []
+    internal = {}
+    for query, result in _run_queries(lens, get_default_queries()):
+        if not query.internal:
+            visible_results.append(result)
+        internal[query.label] = result
 
-    for cq in get_default_queries():
-        t0 = _time.time()
-        qr, _ = lens.query(cq.sql, label=cq.label)
-        elapsed = _time.time() - t0
-        rows = len(qr.rows) if qr.rows else 0
-        err = f" ERROR: {qr.error}" if qr.error else ""
-        console.print(f"    [dim]{cq.label}: {rows} rows ({elapsed:.1f}s){err}[/dim]")
-        if not cq.internal:
-            visible_results.append(qr)
-        internal[cq.label] = qr
-
-    t0 = _time.time()
+    t0 = time.monotonic()
     cpu_ext = internal.get("CPU Op External IDs")
     gpu_ext = internal.get("GPU Kernel External IDs")
     dims = internal.get("CPU Op Input Dimensions")
@@ -94,7 +122,7 @@ def _run_prebuilt(lens: TraceProc) -> list[QueryResult]:
             console.print(f"    [dim]GEMM Shape Breakdown: {len(gemm_bd.rows)} rows[/dim]")
             console.print(f"    [dim]Op Shape Breakdown: {len(op_bd.rows)} rows[/dim]")
 
-    console.print(f"    [dim]Python post-processing: {_time.time() - t0:.1f}s[/dim]")
+    console.print(f"    [dim]Python post-processing: {time.monotonic() - t0:.1f}s[/dim]")
 
     input_types = internal.get("CPU Op Input Types")
     if input_types and input_types.rows:
@@ -104,37 +132,10 @@ def _run_prebuilt(lens: TraceProc) -> list[QueryResult]:
 
 
 def _run_profiling_queries(lens: TraceProc) -> list[QueryResult]:
-    """Run only the queries needed for the profiling pipeline (fast path)."""
-    import time as _time
-
-    results: list[QueryResult] = []
-    for cq in get_profiling_queries():
-        t0 = _time.time()
-        qr, _ = lens.query(cq.sql, label=cq.label)
-        elapsed = _time.time() - t0
-        rows = len(qr.rows) if qr.rows else 0
-        err = f" ERROR: {qr.error}" if qr.error else ""
-        console.print(f"    [dim]{cq.label}: {rows} rows ({elapsed:.1f}s){err}[/dim]")
-        results.append(qr)
-    return results
-
-
-def _run_merge_queries(lens: TraceProc) -> list[QueryResult]:
-    """Merge multi-rank analyses."""
-    from profilelens.trace.queries import (
-        AGGREGATE_KERNEL_TIME,
-        KERNEL_DISPATCH_DURATIONS,
-    )
-
-    out: list[QueryResult] = []
-    for cq in (AGGREGATE_KERNEL_TIME, KERNEL_DISPATCH_DURATIONS):
-        qr, _ = lens.query(cq.sql, label=cq.label)
-        out.append(qr)
-    return out
+    return [result for _, result in _run_queries(lens, get_profiling_queries())]
 
 
 def _build_parent_chain(cpu_ext: "QueryResult", gpu_ext: "QueryResult") -> "QueryResult":
-    """Build parent-chain data from the simple External id queries."""
     from profilelens.dtypes import QueryResult
 
     ext_to_gpu_dur: dict[int, float] = {}
@@ -164,26 +165,6 @@ def _build_parent_chain(cpu_ext: "QueryResult", gpu_ext: "QueryResult") -> "Quer
 from profilelens.profile._proc_utils import WorkloadTimeout as _WorkloadTimeout  # noqa: E402
 from profilelens.profile._proc_utils import reap_process_group as _reap_process_group
 from profilelens.profile._proc_utils import wait_with_watchdog as _wait_with_watchdog  # noqa: E402
-
-
-def _aggregate_phase_audit(audit_dir: Path) -> dict[str, int]:
-    """Sum per-PID audit JSONs written by the ``_worker_shim/sitecustomize.py`` hooks."""
-    totals: dict[str, int] = {"processes": 0}
-    if not audit_dir.is_dir():
-        return totals
-    for path in audit_dir.glob("*.json"):
-        try:
-            with open(path) as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            continue
-        totals["processes"] += 1
-        for k, v in data.items():
-            if k in ("pid", "ppid"):
-                continue
-            if isinstance(v, int):
-                totals[k] = totals.get(k, 0) + v
-    return totals
 
 
 def _output_results(results: list[QueryResult], fmt: OutputFormat) -> None:
@@ -228,141 +209,96 @@ def _load_external_ranking(path: str) -> list[str]:
 
 
 def _load_trace_context(path: str) -> dict:
-    """Load external per-kernel timing (e.g. TraceLens) keyed by kernel name."""
-    p = Path(path)
-    if not p.exists():
-        console.print(f"[bold red]Error:[/] trace-context file not found: {path}")
-        raise typer.Exit(1)
-    data = json.loads(p.read_text())
-    items = data if isinstance(data, list) else data.get("kernels", [])
-    out: dict = {}
-    for it in items:
-        if not isinstance(it, dict):
+    """Read original GPU times and optional explicit percentages from an external ranker."""
+    data = _read_json(Path(path), "trace-context")
+    items = data.get("kernels") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("trace-context must contain a list of kernels")
+    out = {}
+    for item in items:
+        if not isinstance(item, dict):
             continue
-        name = (it.get("kernel_name") or it.get("name") or "").strip()
+        name = (item.get("kernel_name") or item.get("name") or "").strip()
         if not name:
             continue
-        if it.get("total_ms") is not None:
-            total_ms = float(it["total_ms"])
-        elif it.get("total_us") is not None:
-            total_ms = float(it["total_us"]) / 1000.0
-        else:
+        total = item.get("total_ms")
+        if total is None and item.get("total_us") is not None:
+            total = float(item["total_us"]) / 1000
+        pct = item.get("e2e_pct")
+        if total is None and pct is None:
             continue
-        count = int(it.get("count") or 0)
-        out[name] = {
-            "total_ms": total_ms, "count": count,
-            "avg_ms": total_ms / count if count > 0 else 0.0,
-        }
-        if it.get("e2e_pct") is not None:
-            pct = float(it["e2e_pct"])
-            if not math.isfinite(pct) or pct < 0:
-                raise ValueError(f"Invalid external e2e_pct for {name}: {it['e2e_pct']}")
-            out[name]["e2e_pct"] = pct
+        if total is not None and (not math.isfinite(float(total)) or float(total) < 0):
+            raise ValueError(f"Invalid original GPU time for {name}")
+        if pct is not None and not 0 <= float(pct) <= 100:
+            raise ValueError(f"Invalid external e2e_pct for {name}: {pct}")
+        if name in out:
+            raise ValueError(f"Duplicate trace-context entry for {name}")
+        out[name] = {"total_ms": float(total) if total is not None else None,
+                     "e2e_pct": float(pct) if pct is not None else None}
     return out
 
 
 def _apply_external_trace_context(
-    analysis_results: "list[QueryResult]", ext: dict
-) -> "list[QueryResult]":
-    """Replace the per-kernel aggregate result with external timing."""
-    from dataclasses import replace as _replace
-
-    if not ext:
-        return analysis_results
-    out: list = []
-    for r in analysis_results:
-        if r.label == "Aggregate Time per Kernel Name":
-            rows = tuple(
-                {"name": name, **v}
-                for name, v in ext.items()
+    analysis_results: list[QueryResult], ext: dict,
+) -> tuple[list[QueryResult], int]:
+    """Partial timing overrides must preserve the original denominator."""
+    results, applied = [], 0
+    for result in analysis_results:
+        if result.label == "Aggregate Time per Kernel Name" and ext:
+            complete = set(ext) == {row["name"] for row in result.rows} and all(
+                item.get("total_ms") is not None for item in ext.values()
             )
-            out.append(_replace(r, rows=rows))
-        else:
-            out.append(r)
-    return out
+            total = math.fsum(item["total_ms"] for item in ext.values()) if complete else 0
+            rows = []
+            for row in result.rows:
+                timing = ext.get(row["name"], {})
+                share = timing.get("e2e_pct")
+                if share is None and total > 0:
+                    share = 100 * timing["total_ms"] / total
+                if share is not None:
+                    row = {**row, "e2e_pct": share}
+                    applied += 1
+                rows.append(row)
+            result = replace(result, rows=tuple(rows))
+        results.append(result)
+    return results, applied
 
 
-def _derive_ranking_and_dtypes(
-    analysis_results: list[QueryResult],
-    top_k: int,
-    dtype_dir: str | None = None,
-    external_ranking: list[str] | None = None,
-):
-    """Return (kernel_names, per_kernel_dtype, observed_dtypes, dtype) for profiling."""
-    from profilelens.profile.dtype_detect import (
-        UNKNOWN_DTYPE,
-        dtype_from_query_result,
-        merge_dtype_sidecar,
-        resolve_kernel_dtypes,
-    )
-    from profilelens.profile.kernel_context import build_kernel_dtype_from_trace
-    from profilelens.profile.runner import extract_top_k_from_results
-
-    if external_ranking:
-        kernel_names = external_ranking[:top_k]
-    else:
-        kernel_names = extract_top_k_from_results(analysis_results, top_k)
-
-    dtype: str | None = None
-    for r in analysis_results:
-        if r.label == "CPU Op Input Types" and r.rows:
-            dtype = dtype_from_query_result(r.rows)
-            break
-    if dtype is None:
-        dtype = UNKNOWN_DTYPE
-
-    sidecar = merge_dtype_sidecar(dtype_dir) if dtype_dir else {}
-    trace_dtypes = build_kernel_dtype_from_trace(analysis_results)
-    per_kernel_dtype, observed_dtypes = resolve_kernel_dtypes(
-        kernel_names, sidecar, trace_dtypes, global_dtype=dtype,
-    )
-    if UNKNOWN_DTYPE in observed_dtypes:
-        dtype = UNKNOWN_DTYPE
-    elif observed_dtypes:
-        dtype = observed_dtypes[0]
-    return kernel_names, per_kernel_dtype, observed_dtypes, dtype
-
-
-def _counter_options(counter_set: str, counters: str | None, dtypes: str | None):
-    """Parse measurement configuration independently of dtype attribution."""
+def _counter_options(counters: str | None, dtypes: str | None):
+    """Explicit counters take precedence over dtype hints."""
+    from profilelens.profile.counter_sets import explicit_counters
     from profilelens.profile.dtype_detect import normalize_counter_dtype_hints
 
-    if counter_set not in {"auto", "custom"}:
-        raise typer.BadParameter("--counter-set must be auto or custom")
-    names = list(dict.fromkeys(c.strip() for c in (counters or "").split(",") if c.strip()))
-    if counters is not None and not names:
-        raise typer.BadParameter("--counters must contain at least one counter name")
-    if names:
-        counter_set = "custom"
-    elif counter_set == "custom":
-        raise typer.BadParameter("--counter-set custom requires --counters")
     try:
-        hints = normalize_counter_dtype_hints(
-            [dt.strip() for dt in (dtypes or "").split(",") if dt.strip()]
-        )
+        names = explicit_counters(counters.split(",") if counters is not None else None)
+        hints = normalize_counter_dtype_hints([dt.strip() for dt in (dtypes or "").split(",") if dt.strip()])
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     if dtypes is not None and not hints:
         raise typer.BadParameter("--dtypes must contain at least one dtype")
-    return counter_set, names or None, hints
+    return list(names) if names else None, hints
 
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+# Pass flags after the executable or -- through to the workload.
+_WORKLOAD_CONTEXT = {"allow_extra_args": True, "allow_interspersed_args": False}
+
+
+@app.command(context_settings=_WORKLOAD_CONTEXT)
+@_input_errors
 def profile(
     ctx: typer.Context,
-    kernel_names: Optional[str] = typer.Option(None, "--kernel-names", help="Comma-separated kernel names/regexes to profile."),
+    kernel_names: Optional[str] = typer.Option(None, "--kernel-names", help="Comma-separated kernel names to profile."),
     from_analysis: Optional[str] = typer.Option(None, "--from-analysis", help="Path to a prior analyze JSON output."),
     trace: Optional[str] = typer.Option(None, "--trace", help="Reuse an existing kineto/torch.profiler trace for sampling/context/dtype instead of a prior analyze JSON. Pair with --rank-from to let an upstream tool (e.g. TraceLens) choose the top-K."),
     rank_from: Optional[str] = typer.Option(None, "--rank-from", help="Path to an external kernel ranking (JSON list or one-name-per-line). Selects the top-K kernels; requires --trace for sampling/dtype context."),
-    trace_context_from: Optional[str] = typer.Option(None, "--trace-context-from", help="Path to an external per-kernel timing JSON ({kernel_name,total_us,count}). Overrides ProfileLens's SQL-derived E2E time-share so the report attributes timing to the upstream ranker (e.g. TraceLens)."),
+    trace_context_from: Optional[str] = typer.Option(None, "--trace-context-from", help="Original per-kernel GPU times or shares for --trace or --from-analysis."),
     dtype_dir: Optional[str] = typer.Option(None, "--dtype-dir", help="Directory of Phase-1 shim dtype sidecars (PROFILELENS_DTYPE_DIR) for dtype-aware counter selection of non-aten kernels."),
-    top_k: int = typer.Option(10, "--top-k", help="Number of top kernels from analysis."),
-    counter_set: str = typer.Option("auto", "--counter-set", help="Counter preset: auto or custom."),
-    counters: Optional[str] = typer.Option(None, "--counters", help="Explicit counter names, comma-separated. Selects the custom counter set; requires single-pass SDK compatibility."),
+    top_k: int = typer.Option(10, "--top-k", min=1, help="Number of top kernels from analysis."),
+    counters: Optional[str] = typer.Option(None, "--counters", help="Collect these comma-separated counter names in one pass. Omit to let ProfileLens choose."),
     dtypes: Optional[str] = typer.Option(None, "--dtypes", help="Comma-separated counter-coverage hints, e.g. BF16,FP8,FP4. Does not assign a dtype to unresolved kernels."),
     run_roofline: bool = typer.Option(True, "--run-roofline/--no-roofline", help="Run roofline microbenchmark."),
     refresh_roofline: bool = typer.Option(False, "--refresh-roofline", help="Force re-run of roofline benchmark."),
-    sample_dispatches: int = typer.Option(10, "--sample-dispatches", help="Dispatches to sample per kernel (0 = profile all)."),
+    sample_dispatches: int = typer.Option(10, "--sample-dispatches", min=0, help="Dispatches to sample per kernel (0 = profile all)."),
     output_dir: str = typer.Option("./profilelens_run", "--output-dir", help="Output directory."),
     output: OutputFormat = typer.Option(OutputFormat.rich, "--output", "-o", help="Output format."),
     workload_timeout: float = typer.Option(
@@ -379,12 +315,12 @@ def profile(
 ) -> None:
     """Profile GPU kernels with HW counters and empirical roofline analysis."""
 
-    counter_set, custom_ctr, counter_dtype_hints = _counter_options(counter_set, counters, dtypes)
+    custom_ctr, counter_dtype_hints = _counter_options(counters, dtypes)
 
     output_dir = os.path.abspath(output_dir)
-    dtype_dir = os.path.abspath(dtype_dir) if dtype_dir else None
-    rank_from = os.path.abspath(rank_from) if rank_from else None
-    from profilelens.profile.runner import run_profile as _run
+    from profilelens.profile.dtype_detect import UNKNOWN_DTYPE, merge_dtype_sidecar, operand_sources, summarize_operands
+    from profilelens.profile.kernel_context import kernel_dtype_candidates
+    from profilelens.profile.runner import extract_top_k_from_results, run_profile as _run
     from profilelens.profile.report import (
         format_profiling_json,
         format_profiling_markdown,
@@ -397,60 +333,42 @@ def profile(
         console.print("[bold red]Error:[/] provide a workload command after --")
         raise typer.Exit(1)
 
-    names: list[str] = []
-    dtype: str | None = None
-    analysis_results: list[QueryResult] | None = None
-    per_kernel_dtype: dict[str, tuple[str, str]] | None = None
-    observed_dtypes: list[str] | None = None
-
+    analysis_results = None
     if trace:
-        lens = _validate_trace(trace)
         console.print(f"  Analyzing supplied trace: {Path(trace).name}")
-        analysis_results = _run_profiling_queries(lens)
-        if trace_context_from:
-            ext_tc = _load_trace_context(trace_context_from)
-            analysis_results = _apply_external_trace_context(analysis_results, ext_tc)
-            console.print(
-                f"  E2E time-share sourced from {Path(trace_context_from).name} "
-                f"({len(ext_tc)} kernels) instead of Perfetto SQL"
-            )
-        external = _load_external_ranking(rank_from) if rank_from else None
-        names, per_kernel_dtype, observed_dtypes, dtype = _derive_ranking_and_dtypes(
-            analysis_results, top_k, dtype_dir=dtype_dir, external_ranking=external,
-        )
-        if not names:
-            console.print("[bold red]Error:[/] no kernels selected from trace/ranking")
-            raise typer.Exit(1)
-        src = "ranking" if external else "trace top-K"
-        console.print(
-            f"  Selected {len(names)} kernels from {src}; "
-            f"observed dtypes: {', '.join(observed_dtypes) or dtype}"
-        )
+        with closing(_validate_trace(trace)) as lens:
+            analysis_results = _run_profiling_queries(lens)
     elif from_analysis:
-        analysis_results = load_analysis_results(from_analysis) or None
-        names, per_kernel_dtype, observed_dtypes, dtype = _derive_ranking_and_dtypes(
-            analysis_results or [], top_k, dtype_dir=dtype_dir,
+        analysis_results = load_analysis_results(from_analysis)
+        if not analysis_results:
+            raise ValueError(f"No readable analysis results in {from_analysis}")
+
+    applied = 0
+    if trace_context_from:
+        if analysis_results is None:
+            raise typer.BadParameter("--trace-context-from needs --trace or --from-analysis")
+        analysis_results, applied = _apply_external_trace_context(
+            analysis_results, _load_trace_context(trace_context_from),
         )
-        if not names:
-            console.print("[bold red]Error:[/] no kernels found in analysis output")
-            raise typer.Exit(1)
-        console.print(f"  Loaded {len(names)} kernels from analysis, dtype={dtype}")
-    elif rank_from:
+        console.print(f"  Applied {applied} external time shares from {Path(trace_context_from).name}")
+
+    if rank_from:
         names = _load_external_ranking(rank_from)[:top_k]
-        if not names:
-            console.print("[bold red]Error:[/] no kernels found in --rank-from file")
-            raise typer.Exit(1)
-        console.print(
-            f"  Loaded {len(names)} kernels from ranking "
-            f"[yellow](no --trace: dispatch sampling/dtype context unavailable)[/yellow]"
-        )
+    elif analysis_results is not None:
+        names = extract_top_k_from_results(analysis_results, top_k)
     elif kernel_names:
-        names = [n.strip() for n in kernel_names.split(",") if n.strip()]
+        names = [name.strip() for name in kernel_names.split(",") if name.strip()]
     else:
-        console.print(
-            "[bold red]Error:[/] provide --trace (+ --rank-from), --from-analysis, or --kernel-names"
-        )
+        console.print("[bold red]Error:[/] provide --trace (+ --rank-from), --from-analysis, or --kernel-names")
         raise typer.Exit(1)
+    if not names:
+        raise ValueError("No kernels selected from the supplied inputs")
+
+    sidecar = merge_dtype_sidecar(dtype_dir) if dtype_dir else {}
+    sources = operand_sources(names, sidecar, kernel_dtype_candidates(analysis_results or []))
+    per_kernel_dtype, observed_dtypes = summarize_operands(sources)
+    dtype = observed_dtypes[0] if len(observed_dtypes) == 1 else UNKNOWN_DTYPE
+    requirements = {name: list(kinds) for name, kinds in sources.items()}
 
     console.print(f"\n[bold]ProfileLens v{__version__}[/bold]  |  profile\n")
 
@@ -458,20 +376,18 @@ def profile(
     profiling_cfg = {
         "rocprofv3_path": cfg.profiling.rocprofv3_path,
         "roofline_cache_dir": cfg.profiling.roofline_cache_dir,
+        "requirements": requirements,
     }
-
     try:
         result = _run(
             kernel_names=names,
             user_command=user_command,
             dtype=dtype,
-            counter_set_mode=counter_set,
             custom_counters=custom_ctr,
             counter_dtype_hints=counter_dtype_hints,
             run_roofline=run_roofline,
             refresh_roofline=refresh_roofline,
             output_dir=output_dir,
-            top_k=top_k,
             sample_dispatches=sample_dispatches,
             analysis_results=analysis_results,
             console=console,
@@ -481,135 +397,67 @@ def profile(
             workload_timeout=workload_timeout,
             workload_idle_timeout=workload_idle_timeout,
         )
-    except RuntimeError as exc:
-        console.print(f"[bold red]Error:[/] {exc}")
+    except (RuntimeError, ValueError, OSError) as exc:
+        console.print(f"Error: {exc}", style="bold red", markup=False)
         raise typer.Exit(1) from exc
 
-    if trace_context_from:
-        from dataclasses import replace as _replace
-        result = _replace(result, trace_context_source="tracelens")
+    if applied:
+        result = replace(result, trace_context_source="external")
 
     if output is OutputFormat.json:
-        console.print(format_profiling_json(result, analysis_results))
+        console.print(format_profiling_json(result, analysis_results), markup=False, highlight=False)
     elif output is OutputFormat.markdown:
-        console.print(format_profiling_markdown(result, analysis_results))
+        console.print(format_profiling_markdown(result, analysis_results), markup=False, highlight=False)
     else:
         print_profiling_rich(result, console, analysis_results)
 
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    json_path = out_path / "report.json"
-    json_path.write_text(format_profiling_json(result, analysis_results))
-
-    md_path = out_path / "REPORT.md"
-    md_path.write_text(format_profiling_markdown(result, analysis_results, output_dir=output_dir))
-
-    console.print(f"\n[bold]Outputs saved to {output_dir}/:[/bold]")
-    console.print("  report.json   - structured JSON report")
-    console.print("  REPORT.md     - human-readable markdown")
+    _save_standalone_report(Path(output_dir), result, analysis_results)
 
 
-@app.command(name="full-analysis", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def full_analysis(
-    ctx: typer.Context,
-    top_k: int = typer.Option(10, "--top-k", help="Top kernels to profile."),
-    counter_set: str = typer.Option("auto", "--counter-set", help="Counter preset: auto or custom."),
-    counters: Optional[str] = typer.Option(None, "--counters", help="Explicit counter names, comma-separated. Selects the custom counter set; requires single-pass SDK compatibility."),
-    dtypes: Optional[str] = typer.Option(None, "--dtypes", help="Comma-separated counter-coverage hints, e.g. BF16,FP8,FP4. Does not assign a dtype to unresolved kernels."),
-    output_dir: str = typer.Option("./profilelens_run", "--output-dir", help="Output directory."),
-    output: OutputFormat = typer.Option(OutputFormat.rich, "--output", "-o", help="Output format."),
-    run_roofline: bool = typer.Option(True, "--run-roofline/--no-roofline", help="Run roofline microbenchmark."),
-    refresh_roofline: bool = typer.Option(False, "--refresh-roofline", help="Force re-run of roofline benchmark."),
-    sample_dispatches: int = typer.Option(10, "--sample-dispatches", help="Dispatches to sample per kernel (0 = profile all)."),
-    workload_timeout: float = typer.Option(
-        0.0, "--workload-timeout",
-        help="Total seconds to allow the workload to run; 0 (the default) means "
-             "no limit -- profiler should not cap how long your workload legitimately takes to complete.",
-    ),
-    workload_idle_timeout: float = typer.Option(
-        1800.0, "--workload-idle-timeout",
-        help="Stop the workload if it makes no progress, no CPU time and no new "
-             "output for this many seconds; 0 disables. Catches deadlocks "
-             "without stopping long-running work.",
-    ),
-) -> None:
-    """One-shot: trace collection + analysis + kernel profiling + consolidated report. The workload must have kineto/torch.profiler tracing enabled internally."""
-    counter_set, custom_ctr, counter_dtype_hints = _counter_options(counter_set, counters, dtypes)
+def _save_standalone_report(folder, result, queries, **details):
+    """Preserve JSON and Markdown if HTML conversion fails."""
+    from profilelens.profile.report import format_profiling_json, render_standalone
+    from profilelens.report_html import IMAGE_NAME, MARKDOWN_NAME, REPORT_NAME, to_html
+
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "report.json").write_text(format_profiling_json(result, queries), encoding="utf-8")
+    text, image, problem = render_standalone(result, queries, **details)
+    if image:
+        (folder / IMAGE_NAME).write_bytes(image)
+    else:
+        (folder / IMAGE_NAME).unlink(missing_ok=True)
+        if problem:
+            console.print(f"Roofline unavailable: {problem}", markup=False, style="yellow")
+    (folder / MARKDOWN_NAME).write_text(text, encoding="utf-8")
+    try:
+        (folder / REPORT_NAME).write_text(to_html(text, image=image), encoding="utf-8")
+    except Exception as exc:
+        # Remove stale output if rendering fails.
+        (folder / REPORT_NAME).unlink(missing_ok=True)
+        console.print(f"HTML conversion failed: {exc}. See {folder / MARKDOWN_NAME}", markup=False, style="yellow")
+    else:
+        console.print(f"  Reports in {folder}: report.json, REPORT.md and report.html", markup=False)
+
+
+def _trace_workload(user_command, output_dir, workload_timeout, workload_idle_timeout):
     import subprocess
-    import time as _time
-
-    output_dir = os.path.abspath(output_dir)
-
-    from profilelens.profile.runner import (
-        collect_recorded_traces,
-        collect_region_paths,
-        extract_top_k_from_results,
-        merge_rank_analyses,
-        run_profile as _run,
-    )
-    from profilelens.profile.dtype_detect import UNKNOWN_DTYPE, dtype_from_query_result
-    from profilelens.profile.report import (
-        format_profiling_json,
-        format_profiling_markdown,
-        print_profiling_rich,
-    )
-
-    user_command = ctx.args
-    if not user_command:
-        console.print("[bold red]Error:[/] provide a workload command after --")
-        raise typer.Exit(1)
-
-    console.print(f"\n[bold]ProfileLens v{__version__}[/bold]  |  full-analysis\n")
-
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
-
-    # Measure roofline peaks first, on an idle GPU.
-    if run_roofline:
-        from profilelens.profile.gpu_detect import detect_gpu
-        from profilelens.profile.roofline_bench import run_roofline_benchmark
-
-        cfg_for_roofline = load_config()
-        try:
-            gpu_for_roofline = detect_gpu(
-                rocprofv3_path=cfg_for_roofline.profiling.rocprofv3_path
-            )
-            cache_dir = cfg_for_roofline.profiling.roofline_cache_dir
-            console.print(
-                "[bold]Roofline pre-pass:[/bold] measuring/using cached peaks before Phase 1"
-            )
-            run_roofline_benchmark(
-                cache_dir,
-                gpu_for_roofline.model,
-                console=console,
-                force=refresh_roofline,
-            )
-        except (RuntimeError, FileNotFoundError) as exc:
-            console.print(
-                f"[yellow]Roofline pre-pass skipped: {exc} (will retry after Phase 1)[/yellow]"
-            )
 
     console.print("[bold]Phase 1:[/bold] Running workload for trace collection...")
-    phase1_audit_dir = Path(output_dir) / ".profilelens_audit_phase1"
-    phase1_audit_dir.mkdir(exist_ok=True)
-    for old in phase1_audit_dir.glob("*.json"):
-        old.unlink()
+    import tempfile
+    from profilelens.profile.trace_observer import SETUP_SCHEMA, prepare_trace
+    from profilelens.profile.runner import collect_recorded_traces
 
-    shim_dir = str(Path(__file__).resolve().parent / "profile" / "_worker_shim")
-    phase1_env = os.environ.copy()
-    existing_pp = phase1_env.get("PYTHONPATH", "")
-    phase1_env["PYTHONPATH"] = (
-        shim_dir + os.pathsep + existing_pp if existing_pp else shim_dir
-    )
-    phase1_env["PROFILELENS_AUDIT_DIR"] = str(phase1_audit_dir)
+    root = Path(tempfile.mkdtemp(prefix="trace-", dir=output_dir))
+    setup = prepare_trace({"schema": SETUP_SCHEMA, "run_id": root.name, "evidence_root": str(root)},
+                          standalone=True)
+    phase1_audit_dir, phase1_dtype_dir = root / "audit", root / "dtype"
+    hooks = setup["environment"]
+    phase1_env = {k: v for k, v in os.environ.items() if k not in hooks["unset"]}
+    phase1_env.update(hooks["set"])
+    for name, paths in hooks["prepend_path"].items():
+        phase1_env[name] = os.pathsep.join([*paths, *filter(None, [phase1_env.get(name)])])
 
-    phase1_dtype_dir = Path(output_dir) / ".profilelens_dtype_phase1"
-    phase1_dtype_dir.mkdir(exist_ok=True)
-    for old in phase1_dtype_dir.glob("*.json"):
-        old.unlink()
-    phase1_env["PROFILELENS_DTYPE_DIR"] = str(phase1_dtype_dir)
-
-    t_before = _time.time()
+    t_before = time.monotonic()
     try:
         proc = subprocess.Popen(user_command, env=phase1_env, start_new_session=True)
     except FileNotFoundError as exc:
@@ -625,285 +473,219 @@ def full_analysis(
         console.print(
             f"[bold red]Error:[/] Phase 1 workload {exc.reason}; stopping it."
         )
-        _reap_process_group(proc.pid, console=console, label="Phase 1 (timeout)")
         raise typer.Exit(1) from None
     finally:
         _reap_process_group(proc.pid, console=console, label="Phase 1")
-    phase1_workload_s = _time.time() - t_before
+    phase1_workload_s = time.monotonic() - t_before
     console.print(f"  Workload exited with code {returncode}")
     console.print(f"  Workload duration (with tracing): {phase1_workload_s:.1f}s")
 
-    audit_total = _aggregate_phase_audit(phase1_audit_dir)
-    triggers = (
-        audit_total.get("torch_profiler_start", 0)
-        + audit_total.get("torch_cuda_profiler_start", 0)
-    )
-    if triggers == 0:
-        console.print(
-            "\n[bold red]Error:[/] no torch.profiler trigger fired in "
-            f"{audit_total.get('processes', 0)} workload process(es).\n"
-            "  profilelens needs your workload to wrap its post-warmup hot loop in:\n"
-            "    [cyan]with torch.profiler.profile(...) as p:  # or llm.start_profile() / stop_profile()[/cyan]\n"
-            "  Phase 2 (PMC capture) is gated on these calls — without them,\n"
-            "  rocprofv3 --selected-regions would record an empty window.\n"
-            f"  Per-PID audit JSONs: {phase1_audit_dir}/"
-        )
-        raise typer.Exit(1)
-    console.print(
-        f"  [dim]Trigger audit: {triggers} torch.profiler start call(s) "
-        f"across {audit_total.get('processes', 0)} process(es)[/dim]"
-    )
+    if returncode:
+        raise RuntimeError(f"Phase 1 workload exited with code {returncode}")
+    return collect_recorded_traces(phase1_audit_dir), phase1_dtype_dir, phase1_workload_s
 
-    rank_traces = collect_recorded_traces(phase1_audit_dir)
-    if not rank_traces:
-        console.print("[bold red]Error:[/] workload did not export a chrome trace via torch.profiler")
-        console.print("  ProfileLens records the exact path from torch.profiler's export_chrome_trace")
-        console.print("  (tensorboard_trace_handler routes through it too). Ensure your workload calls")
-        console.print("  prof.export_chrome_trace(...) or sets on_trace_ready=tensorboard_trace_handler(...).")
-        raise typer.Exit(1)
-    from profilelens.profile.runner import enrich_rank_identities
-    enrich_rank_identities(rank_traces)
-    rank_traces.sort(key=lambda t: (t.rank if t.rank is not None else 1 << 30, t.path.name))
-    primary = rank_traces[0]
-    n_ranks = len(rank_traces)
-    if n_ranks > 1:
-        rk = ", ".join(str(t.rank) for t in rank_traces)
-        console.print(
-            f"  Found {n_ranks} rank traces (ranks {rk}); primary = "
-            f"rank {primary.rank}: {primary.path.name}"
-        )
+
+def _analyze_exports(traces, dtype_dir: Path, top_k: int):
+    """Pool ranks within each recording cycle."""
+    from profilelens.profile.runner import extract_top_k_from_results, merge_rank_analyses
+
+    from profilelens.profile.kernel_context import kernel_dtype_candidates
+    from profilelens.profile.planning import target_dtype_hints
+    from profilelens.profile.trace_observer import standalone_observations
+
+    exports_root = dtype_dir.parent
+    output = exports_root.parent
+    traces.sort(key=lambda t: (t.rank if t.rank is not None else 1 << 30, t.path.name))
+    by_region = {}
+    manifest = []
+    workers, candidates, symbols = {}, [], set()
+    for trace in traces:
+        # Use the worker PID when rank metadata is absent.
+        worker = ("rank", trace.rank) if trace.rank is not None else ("pid", trace.pid)
+        rank = workers.setdefault(worker, trace.rank if trace.rank is not None else -1 - len(workers))
+        region = trace.region or "pl_region_0"
+        group = by_region.setdefault(region, [])
+        lens = _validate_trace(str(trace.path))
+        try:
+            queries = _run_profiling_queries(lens)
+            # External IDs can repeat across ranks and cycles.
+            candidates.extend({"kernel": name, "input_types": kinds}
+                              for name, kinds in kernel_dtype_candidates(queries).items())
+            for result in queries:
+                if result.label == "Aggregate Time per Kernel Name":
+                    symbols.update(row["name"] for row in result.rows)
+                    trace.kernel_events = sum(row["count"] for row in result.rows)
+        finally:
+            lens.close()
+        if group:
+            # Only timings and dispatch counts are pooled across workers.
+            queries = [q for q in queries if q.label in ("Aggregate Time per Kernel Name",
+                                                        "Kernel Dispatch Durations")]
+        group.append((rank, queries))
+        manifest.append({
+            "logical_rank": trace.rank, "trace_rank": trace.trace_rank, "world_size": trace.world_size,
+            "tp": trace.tp, "ep": trace.ep, "phase1_worker_pid": trace.pid,
+            "trace_file": trace.path.name, "region": region,
+            "shim_sidecar": trace.pid is not None and (dtype_dir / f"{trace.pid}.json").is_file(),
+        })
+
+    def pool(entries, keep=()):
+        (rank, primary), *others = entries
+        if not others:
+            return primary, None
+        return merge_rank_analyses(primary, others, primary_rank=rank, top_k=top_k, keep_names=keep)
+
+    if len(by_region) == 1:
+        region, entries = next(iter(by_region.items()))
+        results, breakdown = pool(entries)
+        contexts = {region: results}
     else:
-        console.print(f"  Found trace: {primary.path}")
+        contexts = {region: pool(entries)[0] for region, entries in by_region.items()}
+        # Retain per-cycle targets outside the pooled Top-K for sampling.
+        keep = tuple(name for queries in contexts.values() for name in extract_top_k_from_results(queries, top_k))
+        results, breakdown = pool([entry for group in by_region.values() for entry in group], keep)
+    if len(workers) > 1 or (output / "phase1_ranks.json").exists():
+        breakdown = breakdown or {"n_ranks": len(workers), "ep_asymmetric": False}
+        breakdown["rank_manifest"] = manifest
+        breakdown["join_keys"] = {"phase1_shim_to_trace": "pid", "across_phases_and_replay": "logical_rank",
+                                  "note": "Phase-1 and Phase-2 PIDs differ (separate launches)."}
+        (output / "phase1_ranks.json").write_text(json.dumps(breakdown, indent=2))
+        if breakdown["ep_asymmetric"]:
+            console.print("[yellow]Ranks have different Top-K sets. Ranking uses pooled GPU time.[/yellow]")
+    (output / "analysis.json").write_text(format_json(results), encoding="utf-8")
+    selections = {region: extract_top_k_from_results(queries, top_k) for region, queries in contexts.items()}
+    selected = list(dict.fromkeys(name for names in selections.values() for name in names))
+    if not selected:
+        raise RuntimeError("no GPU kernels found in trace")
+    hooks, graphs = standalone_observations(exports_root, traces, selected, sorted(symbols))
+    evidence = target_dtype_hints("workload", tuple(candidates), selected, hooks)
+    return results, contexts, len(workers), selections, evidence, graphs
 
-    shim_pids = {p.stem for p in phase1_dtype_dir.glob("*.json")}
-    rank_manifest = [
-        {
-            "logical_rank": rt.rank,
-            "trace_rank": rt.trace_rank,
-            "world_size": rt.world_size,
-            "tp": rt.tp,
-            "ep": rt.ep,
-            "phase1_worker_pid": rt.pid,
-            "trace_file": rt.path.name,
-            "shim_sidecar": (str(rt.pid) in shim_pids) if rt.pid is not None else False,
-        }
-        for rt in rank_traces
-    ]
-    if n_ranks > 1:
-        joined = sum(1 for m in rank_manifest if m["shim_sidecar"])
-        console.print(
-            f"  [dim]Rank manifest: {joined}/{n_ranks} ranks joined to a Phase-1 "
-            f"shim sidecar by PID[/dim]"
-        )
 
-    console.print("\n[bold]Phase 1:[/bold] Analyzing trace (fast profiling path)...")
-    lens = _validate_trace(str(primary.path))
-    import time as _t1
-    t_analysis_start = _t1.time()
-    analysis_results = _run_profiling_queries(lens)
+def _save_full_reports(result, output, analysis, contexts, flydsl_args, names, n_ranks, selections, graphs):
+    from profilelens.profile.report import format_profiling_json, format_profiling_markdown, print_profiling_rich
+    from profilelens.profile.kernel_names import boundary_kernel_name
 
-    rank_breakdown: dict | None = None
-    if n_ranks > 1:
-        console.print(f"  Ingesting {n_ranks - 1} additional rank trace(s) for merged top-K/CV...")
-        extra: list[tuple[int, list[QueryResult]]] = []
-        for rt in rank_traces[1:]:
-            try:
-                rlens = _validate_trace(str(rt.path))
-                extra.append((rt.rank if rt.rank is not None else -1, _run_merge_queries(rlens)))
-                console.print(f"    [dim]rank {rt.rank}: merged[/dim]")
-            except Exception as exc:
-                console.print(f"    [yellow]rank {rt.rank}: skipped ({exc})[/yellow]")
-        analysis_results, rank_breakdown = merge_rank_analyses(analysis_results, extra)
-        if rank_breakdown.get("ep_asymmetric"):
-            console.print(
-                "  [yellow]EP-asymmetric: ranks run different top-K kernel sets "
-                "(expert-sharded). Merged top-K spans all ranks.[/yellow]"
-            )
+    details = {"flydsl_args": flydsl_args}
+    if output is OutputFormat.json:
+        console.print(format_profiling_json(result, analysis), markup=False, highlight=False)
+    elif output is OutputFormat.markdown:
+        console.print(format_profiling_markdown(result, analysis, **details), markup=False, highlight=False)
+    else:
+        print_profiling_rich(result, console, analysis)
 
-    t_analysis = _t1.time() - t_analysis_start
-    console.print(f"  Analysis completed in {t_analysis:.1f}s")
+    root = Path(result.output_dir)
+    if n_ranks == 1 and len(contexts) > 1:
+        for region, kernels in result.per_region_kernels.items():
+            folder = root / names[region]
+            wanted = {boundary_kernel_name(name) for name in selections[region]}
+            rows = tuple(k for k in kernels if boundary_kernel_name(k.kernel_name) in wanted)
+            missing = wanted - {boundary_kernel_name(k.kernel_name) for k in rows}
+            if missing:
+                raise RuntimeError(f"Missing selected kernels for {region}: {', '.join(sorted(missing))}")
+            observed = graphs.by_region.get(region)
+            local = replace(result, kernels=rows, per_region_kernels={},
+                            graph_inputs=observed.inputs if observed else {},
+                            trace_warning=observed.warning if observed else "")
+            _save_standalone_report(folder, local, contexts[region], **details)
+    else:
+        _save_standalone_report(root, result, analysis, **details)
 
-    if rank_breakdown is not None:
-        rank_breakdown["rank_manifest"] = rank_manifest
-        rank_breakdown["join_keys"] = {
-            "phase1_shim_to_trace": "pid",
-            "across_phases_and_replay": "logical_rank",
-            "note": "Phase-1 and Phase-2 PIDs differ (separate launches).",
-        }
-        ranks_json = Path(output_dir) / "phase1_ranks.json"
-        ranks_json.write_text(json.dumps(rank_breakdown, indent=2))
-        console.print(f"  Per-rank Phase-1 breakdown + manifest -> {ranks_json.name}")
 
-    kernel_names = extract_top_k_from_results(analysis_results, top_k)
-    if not kernel_names:
-        console.print("[bold red]Error:[/] no GPU kernels found in trace")
+def _preserve_counter_output(root: Path) -> None:
+    """Keep prior counter files out of the next capture."""
+    profile = root / "profile"
+    if profile.is_symlink() or (profile.exists() and not profile.is_dir()):
+        raise ValueError(f"expected a profile directory at {profile}")
+    if profile.is_dir() and any(profile.iterdir()):
+        number = 1
+        while (root / f"profile.previous-{number}").exists():
+            number += 1
+        profile.rename(root / f"profile.previous-{number}")
+
+
+@app.command(name="full-analysis", context_settings=_WORKLOAD_CONTEXT)
+def full_analysis(
+    ctx: typer.Context,
+    top_k: int = typer.Option(10, "--top-k", min=1, help="Top kernels to profile."),
+    counters: Optional[str] = typer.Option(None, "--counters", help="Collect these comma-separated counter names in one pass. Omit to let ProfileLens choose."),
+    dtypes: Optional[str] = typer.Option(None, "--dtypes", help="Comma-separated counter-coverage hints, e.g. BF16,FP8,FP4. Does not assign a dtype to unresolved kernels."),
+    output_dir: str = typer.Option("./profilelens_run", "--output-dir", help="Output directory."),
+    output: OutputFormat = typer.Option(OutputFormat.rich, "--output", "-o", help="Output format."),
+    run_roofline: bool = typer.Option(True, "--run-roofline/--no-roofline", help="Run roofline microbenchmark."),
+    refresh_roofline: bool = typer.Option(False, "--refresh-roofline", help="Force re-run of roofline benchmark."),
+    sample_dispatches: int = typer.Option(0, "--sample-dispatches", min=0, help="Dispatches to sample per kernel. Default 0 collects all selected dispatches."),
+    workload_timeout: float = typer.Option(
+        0.0, "--workload-timeout",
+        help="Total seconds to allow the workload to run; 0 (the default) means "
+             "no limit -- profiler should not cap how long your workload legitimately takes to complete.",
+    ),
+    workload_idle_timeout: float = typer.Option(
+        1800.0, "--workload-idle-timeout",
+        help="Stop the workload if it makes no progress, no CPU time and no new "
+             "output for this many seconds; 0 disables. Catches deadlocks "
+             "without stopping long-running work.",
+    ),
+) -> None:
+    """Trace the workload, collect hardware counters with Kineto off, then publish the analysis."""
+    from profilelens.profile.dtype_detect import UNKNOWN_DTYPE, load_flydsl_args, summarize_operands
+    from profilelens.profile.runner import run_profile
+
+    custom_ctr, hints = _counter_options(counters, dtypes)
+    if not ctx.args:
+        console.print("[bold red]Error:[/] provide a workload command after --")
         raise typer.Exit(1)
-    console.print(f"  Top-{top_k} kernels: {', '.join(n[:30] for n in kernel_names[:3])}...")
 
-    dtype: str | None = None
-    for r in analysis_results:
-        if r.label == "CPU Op Input Types" and r.rows:
-            dtype = dtype_from_query_result(r.rows)
-            break
-    if dtype is None:
-        dtype = UNKNOWN_DTYPE
-
-    from profilelens.profile.dtype_detect import (
-        merge_dtype_sidecar,
-        resolve_kernel_dtypes,
-    )
-    from profilelens.profile.kernel_context import build_kernel_dtype_from_trace
-
-    sidecar = merge_dtype_sidecar(phase1_dtype_dir)
-    trace_dtypes = build_kernel_dtype_from_trace(analysis_results)
-    per_kernel_dtype, observed_dtypes = resolve_kernel_dtypes(
-        kernel_names, sidecar, trace_dtypes, global_dtype=dtype,
-    )
-    if UNKNOWN_DTYPE in observed_dtypes:
-        dtype = UNKNOWN_DTYPE
-    elif observed_dtypes:
-        dtype = observed_dtypes[0]
-    n_triton = sum(1 for _, s in per_kernel_dtype.values() if s == "triton_hook")
-    n_trace = sum(1 for _, s in per_kernel_dtype.values() if s == "trace_corr")
-    n_name = sum(1 for _, s in per_kernel_dtype.values() if s == "name_fallback")
-    console.print(
-        f"  Kernel dtype resolution: {', '.join(observed_dtypes) or UNKNOWN_DTYPE} "
-        f"[dim](top-K sources: {n_triton} triton, {n_trace} trace, "
-        f"{n_name} name-fallback)[/dim]"
-    )
-
-    analysis_json = Path(output_dir) / "analysis.json"
-    analysis_json.parent.mkdir(parents=True, exist_ok=True)
-    from profilelens.trace.formatter import format_json
-    analysis_json.write_text(format_json(analysis_results))
-
-    console.print(f"\n[bold]Phase 2:[/bold] Profiling {len(kernel_names)} kernels...")
-
+    root = Path(output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    console.print(f"\n[bold]ProfileLens v{__version__}[/bold]  |  full-analysis\n")
     cfg = load_config()
-    profiling_cfg = {
-        "rocprofv3_path": cfg.profiling.rocprofv3_path,
-        "roofline_cache_dir": cfg.profiling.roofline_cache_dir,
-    }
-
-    phase1_regions = collect_region_paths(phase1_audit_dir)
-    eff_sample = 0 if len(phase1_regions) > 1 else sample_dispatches
-    if len(phase1_regions) > 1:
-        console.print(
-            f"  [dim]{len(phase1_regions)} scenarios -> per-scenario reports "
-            f"(profiling all dispatches in selected regions)[/dim]"
-        )
+    from profilelens.profile.rocprofv3 import find_rocprofv3
 
     try:
-        prof_result = _run(
-            kernel_names=kernel_names,
-            user_command=user_command,
-            dtype=dtype,
-            counter_set_mode=counter_set,
-            custom_counters=custom_ctr,
-            counter_dtype_hints=counter_dtype_hints,
-            run_roofline=run_roofline,
-            refresh_roofline=refresh_roofline,
-            output_dir=output_dir,
-            top_k=top_k,
-            sample_dispatches=eff_sample,
-            analysis_results=analysis_results,
-            console=console,
-            profiling_config=profiling_cfg,
-            per_kernel_dtype=per_kernel_dtype,
-            observed_dtypes=observed_dtypes,
-            workload_timeout=workload_timeout,
-            workload_idle_timeout=workload_idle_timeout,
-        )
-    except RuntimeError as exc:
-        console.print(f"[bold red]Error:[/] {exc}")
-        raise typer.Exit(1) from exc
-
-    from dataclasses import replace as _replace
-    prof_result = _replace(prof_result, phase1_workload_s=round(phase1_workload_s, 1))
-
-    phase2_audit_dir = Path(output_dir) / "profile" / ".profilelens_audit"
-    p2_audit = _aggregate_phase_audit(phase2_audit_dir)
-    p2_starts = (
-        p2_audit.get("torch_profiler_start", 0)
-        + p2_audit.get("torch_cuda_profiler_start", 0)
-    )
-    p2_resumes = p2_audit.get("roctx_resume", 0)
-    if p2_starts > 0 and p2_resumes == 0:
-        console.print(
-            "  [bold yellow]Warning:[/] Phase 2 hook fired but roctx never emitted.\n"
-            "    --selected-regions captured nothing. Check that\n"
-            f"    PROFILELENS_ROCTX_SITE points to a directory containing the\n"
-            "    'roctx' Python package (libpyroctx.so). Inspect:\n"
-            f"    {phase2_audit_dir}/"
-        )
-    elif p2_starts > 0:
-        console.print(
-            f"  [dim]Phase 2 trigger audit: {p2_starts} start call(s), "
-            f"{p2_resumes} roctx resume(s) across "
-            f"{p2_audit.get('processes', 0)} process(es)[/dim]"
-        )
-
-    console.print("\n[bold]Consolidated Report[/bold]")
-    if output is OutputFormat.json:
-        console.print(format_profiling_json(prof_result, analysis_results))
-    elif output is OutputFormat.markdown:
-        console.print(format_profiling_markdown(
-            prof_result, analysis_results,
-            flydsl_args=sidecar.get("flydsl_args"),
-            capture_graphs=sidecar.get("capture_graphs")))
-    else:
-        print_profiling_rich(prof_result, console, analysis_results)
-
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    regions = prof_result.per_region_kernels
-    if n_ranks <= 1 and len(regions) > 1:
-        from dataclasses import replace as _replace
-        region_paths = collect_region_paths(phase1_audit_dir)
-        written = []
-        for rname, kps in regions.items():
-            mapped = region_paths.get(rname)
-            folder_name = Path(mapped).name.split(".")[0] if mapped else rname
-            folder = out_path / folder_name
-            folder.mkdir(parents=True, exist_ok=True)
-            sub = _replace(prof_result, kernels=kps, per_region_kernels={})
-            (folder / "report.json").write_text(format_profiling_json(sub, analysis_results))
-            (folder / "REPORT.md").write_text(
-                format_profiling_markdown(
-                    sub, analysis_results, output_dir=str(folder),
-                    flydsl_args=sidecar.get("flydsl_args"),
-                    capture_graphs=sidecar.get("capture_graphs"),
-                )
-            )
-            written.append(folder_name)
-        console.print(
-            f"  [bold]{len(written)} independent scenarios[/bold] -> per-scenario folders: "
-            + ", ".join(written)
-        )
-    else:
-        json_path = out_path / "report.json"
-        json_path.write_text(format_profiling_json(prof_result, analysis_results))
-        md_path = out_path / "REPORT.md"
-        md_path.write_text(format_profiling_markdown(
-            prof_result, analysis_results, output_dir=output_dir,
-            flydsl_args=sidecar.get("flydsl_args"),
-            capture_graphs=sidecar.get("capture_graphs")))
-
-    phase2_workload_s = prof_result.profiling_duration_s
-    overhead = (phase2_workload_s / phase1_workload_s - 1) * 100 if phase1_workload_s > 0 else 0
-    console.print("\n[bold]Timing:[/bold]")
-    console.print(f"  Phase 1 workload (tracing):   {phase1_workload_s:.1f}s")
-    console.print(f"  Phase 2 workload (profiling):  {phase2_workload_s:.1f}s")
-    if overhead >= 0:
-        console.print(f"  Profiling overhead:            {overhead:+.0f}%")
-    else:
-        console.print(f"  Profiling overhead:            {overhead:.0f}%")
-
-    console.print(f"\n[bold]Outputs saved to {output_dir}/:[/bold]")
-    console.print("  report.json   - structured JSON report")
-    console.print("  REPORT.md     - human-readable markdown")
-    console.print("  analysis.json - Phase 1 trace analysis")
+        profiler = find_rocprofv3(cfg.profiling.rocprofv3_path)
+        traces, dtype_dir, seconds = _trace_workload(ctx.args, root, workload_timeout, workload_idle_timeout)
+        console.print("[bold]Phase 1:[/bold] Analyzing trace (fast profiling path)...")
+        analysis, contexts, n_ranks, selections, evidence, graphs = _analyze_exports(traces, dtype_dir, top_k)
+        # Only active-window observations inform counter selection.
+        flydsl_args = load_flydsl_args(dtype_dir)
+        kernels = list(evidence["by_kernel"])
+        sources = {}
+        for name in kernels:
+            origins = sources[name] = {}
+            for source, candidates in evidence["sources"].get(name, {}).items():
+                for dt in candidates:
+                    origins.setdefault(dt, source)
+        types, _ = summarize_operands(sources)
+        observed = evidence["hints"]
+        dtype = observed[0] if len(observed) == 1 and not evidence["unresolved"] else UNKNOWN_DTYPE
+        if len(contexts) > 1 and sample_dispatches:
+            console.print("Multiple regions use all dispatches so each scenario retains its own counts.")
+            sample_dispatches = 0
+        console.print(f"[bold]Phase 2:[/bold] Profiling {len(kernels)} kernels with Kineto off")
+        _preserve_counter_output(root)
+        result = run_profile(
+            kernel_names=kernels, user_command=ctx.args, dtype=dtype,
+            custom_counters=custom_ctr, counter_dtype_hints=hints,
+            run_roofline=run_roofline, refresh_roofline=refresh_roofline, output_dir=str(root),
+            sample_dispatches=sample_dispatches, analysis_results=analysis, console=console,
+            profiling_config={"profiler": profiler,
+                              "roofline_cache_dir": cfg.profiling.roofline_cache_dir, "kineto_collection": False,
+                              "expected_regions": list(contexts), "region_contexts": contexts,
+                              "graph_plan_dir": str(dtype_dir), "target_evidence": evidence},
+            per_kernel_dtype=types, observed_dtypes=observed, workload_timeout=workload_timeout,
+            workload_idle_timeout=workload_idle_timeout)
+        result = replace(result, phase1_workload_s=round(seconds, 1),
+                         trace_warning=graphs.warning, graph_inputs=graphs.inputs)
+        names = {t.region: t.path.name.split(".")[0] for t in traces}
+        if len(set(names.values())) != len(names) or any(not name or name == "profile" for name in names.values()):
+            names = {region: region for region in contexts}
+        console.print("[bold]Consolidated Report[/bold]")
+        _save_full_reports(result, output, analysis, contexts, flydsl_args, names, n_ranks, selections, graphs)
+    except (RuntimeError, ValueError, OSError) as error:
+        console.print(f"Error: {error}", style="bold red", markup=False)
+        raise typer.Exit(1) from error
+    console.print(f"Trace pass: {seconds:.1f}s. Counter pass: {result.profiling_duration_s:.1f}s.")
 
 
 @app.command()
@@ -912,11 +694,11 @@ def analyze(
     output: OutputFormat = typer.Option(OutputFormat.rich, "--output", "-o", help="Output format."),
 ) -> None:
     """Run the deterministic pre-built trace analysis queries."""
-    lens = _validate_trace(trace_file)
+    lens = _validate_trace(trace_file, strict=False)
 
     console.print(f"[bold]ProfileLens v{__version__}[/bold]  |  {trace_file}\n")
 
-    with console.status("Running pre-built queries..."):
+    with closing(lens), console.status("Running pre-built queries..."):
         results = _run_prebuilt(lens)
     _output_results(results, output)
 
@@ -939,12 +721,13 @@ def query(
             raise typer.Exit(1)
         lens = TraceProc(addr=server)
     elif trace_file and sql:
-        lens = _validate_trace(trace_file)
+        lens = _validate_trace(trace_file, strict=False)
         actual_sql = sql
     else:
         console.print("[bold red]Error:[/] provide TRACE_FILE SQL, or --server SQL.")
         raise typer.Exit(1)
-    qr, err = lens.query(actual_sql, label="user_query")
+    with closing(lens):
+        qr, err = lens.query(actual_sql, label="user_query")
     _output_results([qr], output)
     if err:
         raise typer.Exit(1)
@@ -955,8 +738,8 @@ def tables(
     trace_file: str = typer.Argument(..., help="Path to the trace file."),
 ) -> None:
     """List available Perfetto tables in a trace."""
-    lens = _validate_trace(trace_file)
-    with console.status("Listing tables..."):
+    lens = _validate_trace(trace_file, strict=False)
+    with closing(lens), console.status("Listing tables..."):
         tbl_list, err = lens.list_tables()
     if err:
         console.print(f"[bold red]Error:[/] {err}")
@@ -972,8 +755,9 @@ def schema(
     output: OutputFormat = typer.Option(OutputFormat.rich, "--output", "-o", help="Output format."),
 ) -> None:
     """Show the column schema for a table in the trace."""
-    lens = _validate_trace(trace_file)
-    cols, err = lens.get_schema(table)
+    lens = _validate_trace(trace_file, strict=False)
+    with closing(lens):
+        cols, err = lens.get_schema(table)
     if err:
         console.print(f"[bold red]Error:[/] {err}")
         raise typer.Exit(1)

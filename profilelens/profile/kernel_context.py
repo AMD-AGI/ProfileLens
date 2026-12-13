@@ -1,43 +1,45 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Build per-kernel context (Module, Op, Shape) from Phase 1 trace data."""
+"""Link original dispatch timing to operators, modules and input shapes."""
 
 from __future__ import annotations
 
+import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any
 
 from profilelens.dtypes import QueryResult
+from profilelens.profile._worker_shim._pl_types import normalize_compute_dtype as _normalize_trace_dtype
 from profilelens.profile.kernel_names import add_canonical_aliases
 
 
-def kernel_time_share(row: dict[str, Any], total_kernel_ms: float) -> float:
-    """Preserve an upstream timing denominator when it supplied a percentage."""
-    if row.get("e2e_pct") is not None:
-        return round(float(row["e2e_pct"]), 1)
-    return (
-        round((row.get("total_ms", 0) or 0) / total_kernel_ms * 100.0, 1)
-        if total_kernel_ms > 0 else 0.0
-    )
+def kernel_time_share(row: dict[str, Any], total_kernel_ms: float) -> float | None:
+    """Preserve the original time denominator and full precision for scoring."""
+    share = row.get("e2e_pct")
+    if share is None:
+        if row.get("total_ms") is None or total_kernel_ms <= 0:
+            return None
+        share = row["total_ms"] / total_kernel_ms * 100.0
+    share = float(share)
+    return share if math.isfinite(share) and share >= 0 else None
 
 
 @dataclass
 class KernelContext:
-    """Phase 1 trace context attributed to a single GPU kernel."""
-
     kernel_name: str
     op: str = "unknown"
-    op_invocations: int = 0
     module: str = "unknown"
     shape: str = ""
     avg_us: float = 0.0
     total_ms: float = 0.0
     dispatch_count: int = 0
-    e2e_pct: float = 0.0
-    category: str = "unknown"
+    e2e_pct: float | None = None
+    duration_samples_us: tuple[float, ...] = ()
+    rank_counts: tuple[int, ...] = ()
+
 
 def _find_result(results: list[QueryResult], label: str) -> QueryResult | None:
     for r in results:
@@ -70,7 +72,6 @@ def _format_shape(dims: dict[str, int]) -> str:
 
 
 def _build_id_to_shape(dims_result: QueryResult | None) -> dict[int, dict[str, int]]:
-    """Group ``CPU Op Input Dimensions`` rows by slice_id."""
     out: dict[int, dict[str, int]] = defaultdict(dict)
     if not dims_result or not dims_result.rows:
         return out
@@ -86,7 +87,6 @@ def _build_id_to_shape(dims_result: QueryResult | None) -> dict[int, dict[str, i
 def _build_module_chain(id_names_result: QueryResult | None) -> tuple[
     dict[int, str], dict[int, int | None],
 ]:
-    """Map cpu_op id → name and id → parent_id."""
     id_to_name: dict[int, str] = {}
     id_to_parent: dict[int, int | None] = {}
     if not id_names_result or not id_names_result.rows:
@@ -108,7 +108,7 @@ def _walk_to_module(
     id_to_name: dict[int, str],
     id_to_parent: dict[int, int | None],
 ) -> str:
-    """Walk parent chain and return the innermost ``nn.Module:`` ancestor."""
+    """Find the nearest enclosing nn.Module in the CPU call tree."""
     seen: set[int] = set()
     cur = cpu_id
     while cur is not None and cur not in seen:
@@ -121,102 +121,90 @@ def _walk_to_module(
     return "unknown"
 
 
-def build_kernel_dtype_from_trace(
-    analysis_results: list[QueryResult],
-) -> dict[str, str]:
-    """``kernel_name -> compute dtype`` from cpu_op input-type linkage."""
+def kernel_dtype_candidates(analysis_results: list[QueryResult]) -> dict[str, tuple[str, ...]]:
+    """Resolve floating-point operands before pooling exports across ranks or cycles."""
     cpu_ext = _find_result(analysis_results, "CPU Op External IDs")
     gpu_ext = _find_result(analysis_results, "GPU Kernel External IDs")
-    types_q = _find_result(analysis_results, "CPU Op Input Types By Id")
-    if not (cpu_ext and gpu_ext and types_q
-            and cpu_ext.rows and gpu_ext.rows and types_q.rows):
+    types = _find_result(analysis_results, "CPU Op Input Types By Id")
+    if not (cpu_ext and gpu_ext and types and cpu_ext.rows and gpu_ext.rows and types.rows):
         return {}
 
-    from profilelens.profile.dtype_detect import _lowest_precision_dtype
+    by_slice = defaultdict(dict)
+    for row in types.rows:
+        dtype = _normalize_trace_dtype(row.get("dtype"))
+        if dtype and row.get("slice_id") is not None:
+            by_slice[row["slice_id"]][dtype] = None
 
-    sid_dtype: dict[int, str] = {}
-    sid_counts: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for row in types_q.rows:
-        internal = _normalize_trace_dtype(row.get("dtype"))
-        sid = row.get("slice_id")
-        if sid is not None and internal:
-            sid_counts[sid][internal] += 1
-    for sid, counts in sid_counts.items():
-        sid_dtype[sid] = _lowest_precision_dtype(counts)
-
-    ext_to_kernels: dict[int, list[str]] = defaultdict(list)
-    for row in gpu_ext.rows:
-        ext_to_kernels[row["ext_id"]].append(row["name"])
-
-    per_kernel: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    by_launch = defaultdict(dict)
     for row in cpu_ext.rows:
-        dt = sid_dtype.get(row.get("id"))
-        if not dt:
+        if row.get("ext_id") is not None:
+            by_launch[row["ext_id"]].update(by_slice.get(row.get("id"), {}))
+
+    by_kernel = defaultdict(dict)
+    for row in gpu_ext.rows:
+        inputs = by_launch.get(row.get("ext_id"))
+        if inputs and row.get("name"):
+            by_kernel[row["name"]].update(inputs)
+    return {name: tuple(kinds) for name, kinds in by_kernel.items()}
+
+
+def trace_timings(
+    analysis_results: list[QueryResult], *, samples_for: set[str] | None = None,
+) -> dict[str, KernelContext]:
+    """Use exact symbols and total kernel time across the full trace."""
+    agg = _find_result(analysis_results, "Aggregate Time per Kernel Name")
+    if not agg or not agg.rows or agg.error:
+        return {}
+    counts = Counter(row.get("name") for row in agg.rows)
+    totals = [row.get("total_ms") for row in agg.rows]
+    total_ms = sum(totals) if all(t is not None and math.isfinite(t) and t >= 0 for t in totals) else 0.0
+    samples: dict[str, list[float]] = defaultdict(list)
+    durations = _find_result(analysis_results, "Kernel Dispatch Durations")
+    if samples_for and durations and not durations.error:
+        for item in durations.rows:
+            name, ns = item.get("name"), item.get("dur")
+            if name in samples_for and ns is not None and math.isfinite(ns) and ns > 0:
+                samples[name].append(ns / 1000.0)
+    out: dict[str, KernelContext] = {}
+    for row in agg.rows:
+        name = row.get("name", "")
+        if not name or counts[name] != 1:
             continue
-        for kn in ext_to_kernels.get(row.get("ext_id"), []):
-            per_kernel[kn][dt] += 1
-
-    return {
-        kn: _lowest_precision_dtype(counts)
-        for kn, counts in per_kernel.items() if counts
-    }
-
-
-_TRACE_DTYPE_TO_INTERNAL: dict[str, str] = {
-    "c10::BFloat16": "BF16", "BFloat16": "BF16",
-    "c10::Half": "FP16", "Half": "FP16",
-    "c10::Float8_e4m3fn": "FP8", "c10::Float8_e4m3fnuz": "FP8",
-    "c10::Float8_e5m2": "FP8", "c10::Float8_e5m2fnuz": "FP8",
-    "Float8_e4m3fn": "FP8", "Float8_e5m2": "FP8",
-    "float": "FP32", "Float": "FP32",
-    "double": "FP64", "Double": "FP64",
-}
-
-
-def _normalize_trace_dtype(raw: str | None) -> str | None:
-    """Map a trace input-type string to an internal compute dtype, else None."""
-    if not raw:
-        return None
-    return _TRACE_DTYPE_TO_INTERNAL.get(raw)
+        count = row.get("count") or 0
+        total = row.get("total_ms") or 0
+        if not math.isfinite(total) or total < 0:
+            continue
+        durations_us = samples.get(name, ())
+        # An external aggregate may cover a different set of dispatches.
+        if len(durations_us) != count or not math.isclose(math.fsum(durations_us), total * 1000):
+            durations_us = ()
+        out[name] = KernelContext(
+            kernel_name=name,
+            avg_us=total * 1000.0 / count if count > 0 else 0.0,
+            total_ms=total,
+            dispatch_count=count,
+            e2e_pct=kernel_time_share(row, total_ms),
+            duration_samples_us=tuple(durations_us),
+            rank_counts=tuple(row.get("rank_counts", ())),
+        )
+    return out
 
 
 def build_kernel_context_map(
     analysis_results: list[QueryResult],
 ) -> dict[str, KernelContext]:
-    """Construct a kernel_name → KernelContext mapping from Phase 1 data."""
-    from profilelens.trace.categories import categorize_op
-
+    """Attach CPU operator context to original kernel timings."""
+    out = trace_timings(analysis_results)
     cpu_ext = _find_result(analysis_results, "CPU Op External IDs")
     gpu_ext = _find_result(analysis_results, "GPU Kernel External IDs")
-    dims_q  = _find_result(analysis_results, "CPU Op Input Dimensions")
+    dims_q = _find_result(analysis_results, "CPU Op Input Dimensions")
     id_names = _find_result(analysis_results, "CPU Op ID to Name Mapping")
-    agg     = _find_result(analysis_results, "Aggregate Time per Kernel Name")
-
-    if not agg or not agg.rows:
-        return {}
-
-    total_ms = sum(r.get("total_ms", 0) or 0 for r in agg.rows)
-
-    out: dict[str, KernelContext] = {}
-    for row in agg.rows:
-        name = row.get("name", "")
-        if not name:
-            continue
-        out[name] = KernelContext(
-            kernel_name=name,
-            avg_us=round((row.get("avg_ms", 0) or 0) * 1000.0, 2),
-            total_ms=round(row.get("total_ms", 0) or 0, 3),
-            dispatch_count=row.get("count", 0) or 0,
-            e2e_pct=kernel_time_share(row, total_ms),
-        )
 
     if not (cpu_ext and gpu_ext and cpu_ext.rows and gpu_ext.rows):
         return add_canonical_aliases(out)
 
-    kid_to_name: dict[int, str] = {}
     ext_to_kernel_names: dict[int, list[str]] = defaultdict(list)
     for row in gpu_ext.rows:
-        kid_to_name[row["id"]] = row["name"]
         ext_to_kernel_names[row["ext_id"]].append(row["name"])
 
     sid_to_dims = _build_id_to_shape(dims_q)
@@ -224,8 +212,7 @@ def build_kernel_context_map(
 
     per_kernel_op: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     per_kernel_module: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    per_kernel_shape: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    per_kernel_invocations: dict[str, int] = defaultdict(int)
+    per_kernel_shape: dict[str, Counter] = defaultdict(Counter)
 
     for row in cpu_ext.rows:
         eid = row.get("ext_id")
@@ -240,7 +227,6 @@ def build_kernel_context_map(
         module  = _walk_to_module(cpu_id, id_to_name, id_to_parent) if cpu_id is not None else "unknown"
         for kn in kernels:
             per_kernel_op[kn][op_name] += 1
-            per_kernel_invocations[kn] += 1
             if shape:
                 per_kernel_shape[kn][shape] += 1
             if module and module != "unknown":
@@ -251,12 +237,10 @@ def build_kernel_context_map(
         if op_counts:
             top_op, _ = max(op_counts.items(), key=lambda kv: kv[1])
             ctx.op = top_op
-            ctx.op_invocations = per_kernel_invocations.get(kname, 0)
-            ctx.category = categorize_op(top_op)
-        shape_counts = per_kernel_shape.get(kname, {})
-        if shape_counts:
-            top_shape, _ = max(shape_counts.items(), key=lambda kv: kv[1])
-            ctx.shape = top_shape
+        # A shape can represent the symbol only if it covers every original dispatch.
+        shapes = per_kernel_shape.get(kname)
+        if shapes and len(shapes) == 1 and shapes.total() == ctx.dispatch_count:
+            ctx.shape = next(iter(shapes))
         module_counts = per_kernel_module.get(kname, {})
         if module_counts:
             top_module, _ = max(module_counts.items(), key=lambda kv: kv[1])

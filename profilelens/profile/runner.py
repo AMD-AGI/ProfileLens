@@ -1,32 +1,36 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Orchestrator for the profiling pipeline."""
+"""Plan, run and analyze standalone counter collection."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 
 from profilelens.dtypes import KernelProfile, ProfilingResult, QueryResult
-from profilelens.profile.kernel_context import kernel_time_share
+from profilelens.profile.kernel_context import trace_timings
 from profilelens.profile.kernel_names import (
     add_canonical_aliases,
     boundary_kernel_name,
     lookup_kernel,
+    replay_key,
 )
 
+if TYPE_CHECKING:
+    from profilelens.profile.rocprofv3 import GpuInfo
+    from profilelens.profile.planning import CounterPlan, PreparedRoofline
 
-def _raise_if_namespace_mismatch(profile_output: str, kernel_names: list[str]) -> None:
-    from profilelens.profile.parser import parse_kernel_trace
 
-    dispatched = {d.kernel_name for d in parse_kernel_trace(profile_output) if d.kernel_name}
+def _raise_if_namespace_mismatch(dispatched: set[str], kernel_names: tuple[str, ...]) -> None:
     if not dispatched or not kernel_names:
         return
 
@@ -54,50 +58,10 @@ def _raise_if_namespace_mismatch(profile_output: str, kernel_names: list[str]) -
     )
 
 
-def _build_trace_context_map(
-    analysis_results: list[QueryResult],
-) -> dict[str, dict[str, Any]]:
-    """Build kernel_name -> {e2e_pct, trace_total_ms, ...} from analysis."""
-    ctx: dict[str, dict[str, Any]] = {}
-    for r in analysis_results:
-        if r.label == "Aggregate Time per Kernel Name" and r.rows:
-            total_ms = sum(row.get("total_ms", 0) for row in r.rows)
-            for row in r.rows:
-                name = row.get("name", "")
-                if name and total_ms > 0:
-                    ctx[name] = {
-                        "e2e_pct": kernel_time_share(row, total_ms),
-                        "trace_total_ms": row.get("total_ms", 0),
-                        "trace_count": row.get("count", 0),
-                    }
-            break
-    return add_canonical_aliases(ctx)
-
-
-def extract_top_k_kernels(
-    analysis_json_path: str,
-    top_k: int = 10,
-) -> list[str]:
-    """Extract top-K kernel names from a saved analyze JSON output."""
-    with open(analysis_json_path) as f:
-        data = json.load(f)
-
-    if not isinstance(data, list):
-        return []
-
-    for entry in data:
-        if entry.get("label") == "Aggregate Time per Kernel Name":
-            rows = entry.get("rows", [])
-            return [r["name"] for r in rows[:top_k] if r.get("name")]
-
-    return []
-
-
 def extract_top_k_from_results(
     results: list[QueryResult],
     top_k: int = 10,
 ) -> list[str]:
-    """Extract top-K kernel names from in-memory analysis results."""
     for r in results:
         if r.label == "Aggregate Time per Kernel Name" and r.rows:
             return [row["name"] for row in r.rows[:top_k] if row.get("name")]
@@ -105,122 +69,72 @@ def extract_top_k_from_results(
 
 
 def _merge_aggregate_rows(per_rank_rows: list[tuple[Any, ...]]) -> tuple[dict, ...]:
-    """Merge 'Aggregate Time per Kernel Name' rows across ranks."""
-    from collections import defaultdict
-    tot: dict[str, float] = defaultdict(float)
-    cnt: dict[str, int] = defaultdict(int)
-    for rows in per_rank_rows:
-        for row in (rows or ()):
-            name = row.get("name", "")
-            if not name:
-                continue
-            tot[name] += row.get("total_ms", 0) or 0
-            cnt[name] += row.get("count", 0) or 0
-    merged = [
-        {
-            "name": name,
-            "total_ms": round(tot[name], 4),
-            "count": cnt[name],
-            "avg_ms": round(tot[name] / cnt[name], 6) if cnt[name] else 0.0,
-        }
-        for name in tot
-    ]
-    merged.sort(key=lambda r: r["total_ms"], reverse=True)
-    return tuple(merged)
+    from profilelens.trace.queries import pool_symbols
+
+    totals = pool_symbols(
+        (row.get("name", ""), round((row.get("total_ms") or 0) * 1_000_000), row.get("count") or 0)
+        for rows in per_rank_rows for row in rows or ()
+    )
+    return tuple({"name": name, "total_ms": ns / 1_000_000, "count": count,
+                  "avg_ms": ns / (count * 1_000_000) if count else 0.0}
+                 for name, ns, count, _ in totals)
 
 
 def merge_rank_analyses(
     primary: list[QueryResult],
     extra_per_rank: list[tuple[int, list[QueryResult]]],
+    *, primary_rank: int = 0, top_k: int = 20, keep_names: tuple[str, ...] = (),
 ) -> tuple[list[QueryResult], dict[str, Any]]:
-    """Fold per-rank aggregate/dispatch results into the primary analysis."""
-    from profilelens.dtypes import QueryResult
+    """Pool times and dispatches across workers and distinct cycles before selecting names."""
+    aggregate = "Aggregate Time per Kernel Name"
+    dispatch = "Kernel Dispatch Durations"
+    grouped: dict[int, list[tuple[dict, ...]]] = {}
+    durations = []
+    for rank, results in [(primary_rank, primary), *extra_per_rank]:
+        for result in results:
+            if result.label == aggregate and result.rows:
+                grouped.setdefault(rank, []).append(result.rows)
+            elif result.label == dispatch:
+                durations.append(result)
 
-    AGG = "Aggregate Time per Kernel Name"
-    DISP = "Kernel Dispatch Durations"
+    per_rank = {rank: _merge_aggregate_rows(groups) for rank, groups in grouped.items()}
+    pooled = _merge_aggregate_rows([rows for groups in grouped.values() for rows in groups])
+    names = {rank: [row["name"] for row in rows[:top_k]] for rank, rows in per_rank.items()}
+    keep = set(keep_names) | {row["name"] for row in pooled[:top_k]}
+    for local in names.values():
+        keep.update(local)
 
-    def _find(results, label):
-        for r in results:
-            if r.label == label:
-                return r
-        return None
-
-    prim_agg = _find(primary, AGG)
-    rank_agg_rows: list[tuple[Any, ...]] = []
-    per_rank_topk: dict[int, list[str]] = {}
-    if prim_agg and prim_agg.rows:
-        rank_agg_rows.append(prim_agg.rows)
-        per_rank_topk[0] = [r.get("name", "") for r in prim_agg.rows[:20] if r.get("name")]
-
-    for rank, results in extra_per_rank:
-        ragg = _find(results, AGG)
-        if ragg and ragg.rows:
-            rank_agg_rows.append(ragg.rows)
-            per_rank_topk[rank] = [r.get("name", "") for r in ragg.rows[:20] if r.get("name")]
-
-    keep_names: set[str] = set()
-    for names in per_rank_topk.values():
-        keep_names.update(names)
-
-    def _filt(rows):
-        return [r for r in (rows or ()) if r.get("name", "") in keep_names]
-
-    disp_rows_all: list[dict] = []
-    prim_disp = _find(primary, DISP)
-    if prim_disp and prim_disp.rows:
-        disp_rows_all.extend(_filt(prim_disp.rows))
-    for rank, results in extra_per_rank:
-        rdisp = _find(results, DISP)
-        if rdisp and rdisp.rows:
-            disp_rows_all.extend(_filt(rdisp.rows))
-
-    merged_results = list(primary)
-
-    if len(rank_agg_rows) > 1:
-        merged_rows = _merge_aggregate_rows(rank_agg_rows)
-        merged_agg = QueryResult(
-            sql="(merged across ranks)", label=AGG,
-            rows=merged_rows,
-            columns=("name", "total_ms", "count", "avg_ms"),
+    replacements = {}
+    if pooled:
+        # Rank order can change, but per-rank dispatch counts must still match.
+        counts = defaultdict(list)
+        for rows in per_rank.values():
+            for row in rows:
+                counts[row["name"]].append(row["count"])
+        for row in pooled:
+            row["rank_counts"] = sorted(counts[row["name"]])
+        replacements[aggregate] = QueryResult(
+            sql="(merged across ranks)", label=aggregate, rows=pooled,
+            columns=("name", "total_ms", "count", "avg_ms", "rank_counts"),
         )
-        merged_results = [merged_agg if r.label == AGG else r for r in merged_results]
-        if not any(r.label == AGG for r in merged_results):
-            merged_results.append(merged_agg)
-
-    if prim_disp is not None and extra_per_rank and disp_rows_all:
-        merged_disp = QueryResult(
-            sql="(merged across ranks, top-K only)", label=DISP,
-            rows=tuple(disp_rows_all),
-            columns=prim_disp.columns,
+    if durations:
+        replacements[dispatch] = QueryResult(
+            sql="(merged across ranks, top-K only)", label=dispatch,
+            rows=tuple(row for result in durations for row in result.rows if row.get("name") in keep),
+            columns=durations[0].columns,
         )
-        merged_results = [merged_disp if r.label == DISP else r for r in merged_results]
-
-    topk_sets = {rk: set(names) for rk, names in per_rank_topk.items()}
-    asymmetric = False
-    if len(topk_sets) > 1:
-        ref = next(iter(topk_sets.values()))
-        asymmetric = any(s != ref for s in topk_sets.values())
-
-    breakdown = {
-        "n_ranks": len(per_rank_topk),
-        "ranks": sorted(per_rank_topk),
-        "ep_asymmetric": asymmetric,
-        "per_rank_topk": {str(k): v for k, v in sorted(per_rank_topk.items())},
+    merged = [replacements.pop(result.label, result) for result in primary]
+    merged.extend(replacements.values())
+    return merged, {
+        "n_ranks": len(names), "ranks": sorted(names),
+        "ep_asymmetric": len({frozenset(local) for local in names.values()}) > 1,
+        "per_rank_topk": {str(rank): local for rank, local in sorted(names.items())},
     }
-    return merged_results, breakdown
-
-
-import re as _re
-
-# e.g. dp0_pp0_tp3_dcp0_ep3_rank3.<traceid>.pt.trace.json.gz
-_RANK_RE = _re.compile(r"(?:^|[._])rank(\d+)(?:[._]|$)")
-_TP_RE = _re.compile(r"(?:^|[._])tp(\d+)(?:[._]|$)")
-_EP_RE = _re.compile(r"(?:^|[._])ep(\d+)(?:[._]|$)")
 
 
 @dataclass
 class RankTrace:
-    """A per-rank kineto trace and its parsed parallelism coordinates."""
+    """One worker's export of one active profiler interval."""
 
     path: Path
     rank: int | None = None
@@ -229,121 +143,82 @@ class RankTrace:
     trace_rank: int | None = None
     world_size: int | None = None
     pid: int | None = None
+    region: str | None = None
+    kernel_events: int = 0
 
 
-def parse_rank_meta(path: Path) -> RankTrace:
-    """Parse rank/tp/ep coordinates from a trace filename (best effort)."""
-    name = path.name
-    def _grab(rx):
-        m = rx.search(name)
-        return int(m.group(1)) if m else None
-    return RankTrace(path=path, rank=_grab(_RANK_RE), tp=_grab(_TP_RE), ep=_grab(_EP_RE))
+def _recording(path: Path, pid: int, region: str) -> RankTrace:
+    """Prefer the distributed rank over filename tags and use the exporting worker's PID."""
+    import gzip
 
-
-_DIST_RANK_RE = _re.compile(r'"rank"\s*:\s*(\d+)')
-_DIST_WORLD_RE = _re.compile(r'"world_size"\s*:\s*(\d+)')
-_PID_RE = _re.compile(r'"pid"\s*:\s*(\d+)')
-
-
-def parse_trace_identity(path: Path, peek_bytes: int = 4 * 1024 * 1024) -> tuple[int | None, int | None, int | None]:
-    """Read (rank, world_size, worker_pid) from a kineto trace's metadata."""
-
-    import gzip as _gzip
-    from collections import Counter
-
+    tags = {tag: int(index) for tag, index in re.findall(r"(?:^|[._])(rank|tp|ep)(\d+)(?=[._]|$)", path.name)}
+    opener = gzip.open if path.suffix == ".gz" else open
     try:
-        if path.name.endswith(".gz"):
-            with _gzip.open(path, "rb") as f:
-                head = f.read(peek_bytes)
-        else:
-            with open(path, "rb") as f:
-                head = f.read(peek_bytes)
-    except (OSError, _gzip.BadGzipFile, EOFError):
-        return (None, None, None)
-    text = head.decode("utf-8", "replace")
-
-    rank = world = pid = None
-    di = text.find('"distributedInfo"')
-    if di != -1:
-        seg = text[di:di + 400]
-        m = _DIST_RANK_RE.search(seg)
-        if m:
-            rank = int(m.group(1))
-        m = _DIST_WORLD_RE.search(seg)
-        if m:
-            world = int(m.group(1))
-
-    pids = _PID_RE.findall(text)
-    if pids:
-        # The worker PID dominates CPU-side events.
-        pid = int(Counter(pids).most_common(1)[0][0])
-
-    return (rank, world, pid)
-
-
-def enrich_rank_identities(rank_traces: list[RankTrace]) -> list[RankTrace]:
-    """Fill trace_rank/world_size/pid from each trace's metadata in place."""
-
-    for rt in rank_traces:
-        trank, world, pid = parse_trace_identity(rt.path)
-        rt.trace_rank = trank
-        rt.world_size = world
-        if rt.pid is None:
-            rt.pid = pid
-        if trank is not None:
-            rt.rank = trank
-    return rank_traces
+        with opener(path, "rb") as stream:
+            header = stream.read(4 << 20)
+    except (OSError, EOFError) as exc:
+        raise ValueError(f"Cannot read trace header {path}: {exc}") from exc
+    match = re.search(rb'"distributedInfo"\s*:\s*(?=\{)', header)
+    info = {}
+    if match:
+        try:
+            info, _ = json.JSONDecoder().raw_decode(header[match.end():].decode("utf-8", "replace"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid distributedInfo in {path}: {exc}") from exc
+    rank, world = info.get("rank"), info.get("world_size")
+    if ((world is not None and (type(world) is not int or world < 1))
+            or (rank is not None and (type(rank) is not int or rank < 0 or (world is not None and rank >= world)))):
+        raise ValueError(f"Invalid distributed rank {rank!r} or world size {world!r} in {path}")
+    return RankTrace(path, pid=pid, region=region, rank=rank if rank is not None else tags.get("rank"),
+                     tp=tags.get("tp"), ep=tags.get("ep"), trace_rank=rank, world_size=world)
 
 
 def collect_recorded_traces(audit_dir: str | Path) -> list[RankTrace]:
-    """Build the per-rank trace list from paths the worker shim recorded."""
-    audit_dir = Path(audit_dir)
-    if not audit_dir.is_dir():
-        return []
-    best: dict[tuple[str, object], tuple[RankTrace, int]] = {}
-    for f in audit_dir.glob("*.json"):
+    """Validate triggers and collect every worker's active intervals in one audit pass."""
+    traces, files, owners = [], set(), set()
+    started = False
+    for audit in sorted(Path(audit_dir).glob("*.json")):
         try:
-            with open(f) as fh:
-                data = json.load(fh)
-        except (json.JSONDecodeError, OSError):
-            continue
+            data = json.loads(audit.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Cannot read worker audit {audit}: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("region_paths"), dict):
+            raise ValueError(f"Invalid worker audit {audit}: expected region_paths")
         pid = data.get("pid")
-        for raw in data.get("trace_paths", []) or []:
-            p = Path(raw)
-            if not p.is_file():
-                continue
-            rt = parse_rank_meta(p)
-            rt.pid = pid
-            key: tuple[str, object] = (
-                ("rank", rt.rank) if rt.rank is not None else ("pid", pid)
-            )
-            size = p.stat().st_size
-            cur = best.get(key)
-            if cur is None or size > cur[1]:
-                best[key] = (rt, size)
-    return [rt for rt, _ in best.values()]
-
-
-def collect_region_paths(audit_dir: str | Path) -> dict[str, str]:
-    """Merge region-to-trace paths recorded by the worker shim."""
-    audit_dir = Path(audit_dir)
-    merged: dict[str, str] = {}
-    if not audit_dir.is_dir():
-        return merged
-    for f in audit_dir.glob("*.json"):
-        try:
-            with open(f) as fh:
-                data = json.load(fh)
-        except (json.JSONDecodeError, OSError):
-            continue
-        for region, path in (data.get("region_paths") or {}).items():
-            merged.setdefault(region, path)
-    return merged
+        if type(pid) is not int or pid <= 0:
+            raise ValueError(f"Invalid worker PID in {audit}")
+        for name in ("torch_profiler_start", "torch_cuda_profiler_start"):
+            count = data.get(name, 0)
+            if type(count) is not int or count < 0:
+                raise ValueError(f"Invalid {name} count in {audit}")
+            started |= count > 0
+        for region, raw in data["region_paths"].items():
+            if not re.fullmatch(r"pl_region_[0-9]+", region):
+                raise ValueError(f"Invalid profiler region name {region!r} in {audit}")
+            if not isinstance(raw, str) or not Path(raw).is_file():
+                raise ValueError(f"{region} has no readable trace at {raw}")
+            path = Path(raw)
+            stat = path.stat()
+            file_id = stat.st_dev, stat.st_ino
+            if file_id in files:
+                raise ValueError(f"Several recordings share {path}. Export each cycle to a distinct file.")
+            files.add(file_id)
+            trace = _recording(path, pid, region)
+            worker = ("rank", trace.rank) if trace.rank is not None else ("pid", pid)
+            if (worker, region) in owners:
+                raise ValueError(f"Multiple exports for {worker[0]} {worker[1]} in {region}: {path}")
+            owners.add((worker, region))
+            traces.append(trace)
+    if not started:
+        raise ValueError(f"No torch.profiler trigger fired. Check the workload's start/stop calls and {audit_dir}.")
+    if not traces:
+        raise ValueError("Workload did not export a Chrome trace. Call export_chrome_trace or set on_trace_ready.")
+    return traces
 
 
 @dataclass
 class KernelCV:
-    """Dispatch variance info for a kernel."""
+    """Variation in original dispatch durations for one kernel."""
 
     name: str
     count: int
@@ -395,7 +270,7 @@ def _compute_dispatch_sample(
     sample_n: int,
     console: Console,
 ) -> tuple[list[int] | None, dict[str, KernelCV]]:
-    """Analyze dispatch counts and variance, compute iteration IDs to sample."""
+    """Compute dispatch variability and optional sampling indices."""
     import math
     from profilelens.profile.metrics import is_collective_kernel
 
@@ -409,17 +284,7 @@ def _compute_dispatch_sample(
 
     kernel_cv_map: dict[str, KernelCV] = {}
 
-    if not agg or not agg.rows:
-        return None, kernel_cv_map
-
-    name_to_count: dict[str, int] = {}
-    for row in agg.rows:
-        name = row.get("name", "")
-        if name:
-            name_to_count[name] = row.get("count", 0)
-
     if dispatch_dur and dispatch_dur.rows:
-        from collections import defaultdict
         dur_by_name: dict[str, list[float]] = defaultdict(list)
         name_set = set(kernel_names)
         for row in dispatch_dur.rows:
@@ -451,6 +316,10 @@ def _compute_dispatch_sample(
                 is_collective=is_coll,
             )
 
+    # Report trace variability even when sampling is disabled.
+    if sample_n <= 0 or not agg or not agg.rows:
+        return None, kernel_cv_map
+    name_to_count = {row["name"]: row.get("count", 0) for row in agg.rows if row.get("name")}
     window_names = [n for n in kernel_names if not is_collective_kernel(n)]
     if not window_names:
         window_names = kernel_names
@@ -522,6 +391,7 @@ def _compute_dispatch_sample(
 
 
 def _write_rank_breakdown(profiled, profile_output: str, console: Console) -> int:
+    """Record per-rank counter coverage independently of original trace timings."""
     max_ranks = max((getattr(a, "n_ranks", 1) for a in profiled), default=1)
     if max_ranks <= 1:
         return max_ranks
@@ -535,15 +405,12 @@ def _write_rank_breakdown(profiled, profile_output: str, console: Console) -> in
                 agents.add(r.agent_id)
         breakdown[a.kernel_name] = {
             "n_ranks": getattr(a, "n_ranks", 1),
-            "representative_avg_us": round(a.avg_duration_ns / 1000.0, 3),
-            "representative_total_us": round(a.total_duration_ns / 1000.0, 3),
             "per_rank": [
                 {
                     "rank_key": r.rank_key,
                     "agent_id": r.agent_id,
                     "dispatch_count": r.dispatch_count,
-                    "avg_us": round(r.avg_duration_ns / 1000.0, 3),
-                    "total_us": round(r.total_duration_ns / 1000.0, 3),
+                    "counted_dispatches": len(r.dispatches),
                 }
                 for r in ranks
             ],
@@ -559,22 +426,7 @@ def _write_rank_breakdown(profiled, profile_output: str, console: Console) -> in
     except OSError:
         pass
 
-    imbalanced = []
-    for name, info in breakdown.items():
-        durs = [r["avg_us"] for r in info["per_rank"] if r["avg_us"] > 0]
-        if len(durs) >= 2 and min(durs) > 0 and max(durs) / min(durs) >= 2.0:
-            imbalanced.append((name, min(durs), max(durs)))
-
-    console.print(
-        f"  Multi-rank: aggregated {max_ranks} ranks across {len(agents)} GPU "
-        f"agents -> per-rank representative (mean) shown; full breakdown in "
-        f"{out.name}"
-    )
-    for name, lo, hi in imbalanced[:5]:
-        console.print(
-            f"    [yellow]rank imbalance[/yellow] {name[:45]}: "
-            f"{lo:.1f}-{hi:.1f} us/dispatch across ranks"
-        )
+    console.print(f"  Counter coverage: {max_ranks} ranks across {len(agents)} GPU agents. See {out.name}")
     return max_ranks
 
 
@@ -599,95 +451,106 @@ def _warn_if_ranks_missing(profile_output: str, observed: int, console: Console)
     )
 
 
-def run_profile(
-    kernel_names: list[str],
-    user_command: list[str],
-    dtype: str | None = None,
-    counter_set_mode: str = "auto",
-    custom_counters: list[str] | None = None,
-    counter_dtype_hints: list[str] | None = None,
-    run_roofline: bool = True,
-    refresh_roofline: bool = False,
-    output_dir: str = "./profilelens_run",
-    top_k: int = 10,
-    sample_dispatches: int = 10,
-    analysis_results: list[QueryResult] | None = None,
-    console: Console | None = None,
-    profiling_config: dict[str, Any] | None = None,
-    per_kernel_dtype: dict[str, tuple[str, str]] | None = None,
-    observed_dtypes: list[str] | None = None,
-    workload_timeout: float = 0.0,
-    workload_idle_timeout: float = 1800.0,
-) -> ProfilingResult:
-    """Execute the full profiling pipeline."""
-    from profilelens.profile.gpu_detect import detect_gpu
-    from profilelens.profile.planning import prepare_counter_plan, prepare_roofline
-    from profilelens.profile.rocprofv3 import (
-        build_kernel_regex,
-        find_rocprofv3,
-        run_profile as run_rocprofv3,
-    )
-    from profilelens.profile.parser import parse_and_aggregate
-    from profilelens.profile.metrics import compute_kernel_metrics
-    from profilelens.profile.dtype_detect import (
-        UNKNOWN_DTYPE,
-        counter_dtype_coverage,
-        normalize_counter_dtype_hints,
-        resolve_kernel_dtypes,
-    )
+@dataclass(frozen=True)
+class _ProfilePlan:
+    """Profiler and measurement settings fixed before launch."""
 
-    cfg = profiling_config or {}
-    con = console or Console()
-    if counter_set_mode not in {"auto", "custom"}:
-        raise ValueError("counter_set_mode must be auto or custom")
-    if custom_counters:
-        counter_set_mode = "custom"
-    elif counter_set_mode == "custom":
-        raise ValueError("The custom counter set requires explicit counters")
-    resolved_dtypes = (dict(per_kernel_dtype) if per_kernel_dtype is not None
-                       else resolve_kernel_dtypes(kernel_names, None)[0])
+    profiler: str
+    gpu: GpuInfo
+    counters: CounterPlan
+    roofline: PreparedRoofline | None
+    output_dir: str
+    kernel_names: tuple[str, ...]
+    kernel_regex: str
+    kernel_dtypes: dict[str, tuple[str, str]]
+    detected_dtype: str
+    observed_dtypes: tuple[str, ...]
+    sample_dispatches: int
+    iteration_ids: tuple[int, ...] | None
+    kernel_cv: dict[str, KernelCV]
+    kineto_collection: bool
+    expected_regions: frozenset[str] | None
+    region_contexts: dict[str, list[QueryResult]]
+    requirements: dict[str, list[str]]
+    graph_plan_dir: str | None
+
+    @property
+    def profile_output(self) -> str:
+        return os.path.join(self.output_dir, "profile")
+
+
+def _prepare_profile(
+    kernel_names: list[str], *, dtype: str | None, observed_dtypes: list[str] | None,
+    custom_counters: list[str] | None, counter_dtype_hints: list[str] | None,
+    run_roofline: bool, refresh_roofline: bool, output_dir: str,
+    sample_dispatches: int, analysis_results: list[QueryResult] | None, con: Console,
+    cfg: dict[str, Any], per_kernel_dtype: dict[str, tuple[str, str]] | None,
+) -> _ProfilePlan:
+    """Select counters from operand evidence and the workload's GPU capabilities."""
+    from profilelens.profile.counter_sets import explicit_counters
+    from profilelens.profile.dtype_detect import (
+        UNKNOWN_DTYPE, counter_dtype_coverage, normalize_counter_dtype_hints, operand_sources, summarize_operands,
+    )
+    from profilelens.profile.planning import prepare_counter_plan, prepare_roofline
+    from profilelens.profile.rocprofv3 import build_kernel_regex, find_rocprofv3, gpu_info
+
+    requested = explicit_counters(custom_counters)
+    evidence = cfg.get("target_evidence") or {}
+    requirements = evidence.get("by_kernel") or cfg.get("requirements")
+    if per_kernel_dtype is None:
+        sources = operand_sources(kernel_names)
+        resolved_dtypes, detected = summarize_operands(sources)
+        observed_dtypes = [*(observed_dtypes or ()), *detected]
+        requirements = {name: list(kinds) for name, kinds in sources.items()}
+    else:
+        resolved_dtypes = dict(per_kernel_dtype)
+        requirements = requirements or {name: [dt] for name, (dt, _) in resolved_dtypes.items()}
     pkd = add_canonical_aliases(dict(resolved_dtypes))
-    observed_dtypes = sorted({dt for dt, _source in resolved_dtypes.values()})
+    observed_dtypes = list(dict.fromkeys([
+        *(observed_dtypes or ()), *(dt for dt, _source in resolved_dtypes.values()),
+    ]))
     unresolved = [name for name in kernel_names
                   if lookup_kernel(pkd, name, (UNKNOWN_DTYPE, "unresolved"))[0] == UNKNOWN_DTYPE]
     hints = normalize_counter_dtype_hints(counter_dtype_hints or [])
-    coverage = counter_dtype_coverage(observed_dtypes, bool(unresolved), hints)
-    resolution = {"kernels": {name: {"dtype": dt, "source": source}
+    coverage = counter_dtype_coverage(observed_dtypes, hints)
+    if not coverage and dtype and dtype != UNKNOWN_DTYPE:
+        # A workload dtype guides counter selection without identifying individual kernels.
+        coverage = counter_dtype_coverage([dtype])
+        observed_dtypes.extend(coverage)
+    resolution = {"target_sources": evidence.get("sources", {}),
+                  "kernels": {name: {"dtype": dt, "source": source}
                                for name, (dt, source) in resolved_dtypes.items()},
                   "unresolved_kernels": unresolved,
                   "caller_counter_dtype_hints": hints,
-                  "automatic_counter_dtype_coverage": coverage if not custom_counters else [],
-                  "explicit_counters": list(custom_counters or []),
+                  "automatic_counter_dtype_coverage": coverage if requested is None else [],
+                  "explicit_counters": list(requested or ()),
                   "note": "Counter selection is measurement configuration, not evidence of a kernel's dtype. "
                           "Collected MFMA families may cover only part of its arithmetic."}
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     (Path(output_dir) / "dtype_resolution.json").write_text(json.dumps(resolution, indent=2) + "\n")
     if unresolved:
-        selection = ("explicit counters" if custom_counters else
-                     "caller-guided counter coverage" if hints else
-                     "default counter coverage (" + ", ".join(coverage) + ")")
+        selection = "explicit counters" if requested is not None else "automatic counter selection"
         con.print("Compute dtype unresolved for selected kernel(s): "
                   + ", ".join(unresolved) + ". Continuing with " + selection + ".",
                   style="yellow", markup=False)
-        con.print("[yellow]MFMA coverage may be incomplete; unresolved kernels remain UNKNOWN and "
-                  "receive no dtype-specific compute ceiling. Use --dtypes BF16,FP8,FP4 to guide "
-                  "coverage or --counters to request explicit SDK counters.[/yellow]")
-    if custom_counters and hints:
+        con.print("[yellow]Matrix counters can resolve ambiguous operands. Kernels that remain UNKNOWN "
+                  "receive no dtype-specific compute ceiling. Use --dtypes to guide collection or "
+                  "--counters for an explicit list.[/yellow]")
+    if requested is not None and hints:
         con.print("[yellow]Explicit --counters take precedence over --dtypes for collection.[/yellow]")
-    rocprofv3_path = find_rocprofv3(cfg.get("rocprofv3_path", ""))
+    profiler = cfg.get("profiler") or find_rocprofv3(cfg.get("rocprofv3_path"))
 
-    con.print("[bold]Step 1:[/bold] Detecting GPU...")
-    gpu = detect_gpu(rocprofv3_path=rocprofv3_path)
-    con.print(f"  Detected: {gpu.model} ({gpu.arch}), {gpu.cu_count} CUs")
+    con.print("[bold]Step 1:[/bold] Reading workload GPU properties...")
+    gpu = gpu_info(profiler)
+    con.print(f"  {gpu.model} ({gpu.arch})")
 
     con.print("[bold]Step 2:[/bold] Selecting counter set...")
     counter_plan = prepare_counter_plan(
-        rocprofv3_path,
+        profiler,
         observed_dtypes=observed_dtypes,
-        has_unresolved=bool(unresolved),
         counter_dtype_hints=hints,
-        custom_counters=custom_counters,
-        counter_set_mode=counter_set_mode,
+        custom_counters=requested,
+        gpu_arch=gpu.arch, allow_partial=bool(evidence),
         log=lambda m: con.print(f"  {m}", style="yellow", markup=False),
     )
     cset = counter_plan.counter_set
@@ -695,24 +558,23 @@ def run_profile(
         con.print(f"  Observed dtypes: {', '.join(observed_dtypes)}")
     con.print(f"  Counter set: {cset.name} ({len(cset.counters)} counters)")
 
-    roofline_peaks = None
-    peaks_by_dtype: dict[str, Any] = {}
+    roofline = None
     if run_roofline:
         con.print("[bold]Step 3:[/bold] Roofline benchmark...")
         try:
-            prepared = prepare_roofline(
+            roofline = prepare_roofline(
                 gpu, counter_plan=counter_plan, observed_dtypes=observed_dtypes,
                 summary_dtype=UNKNOWN_DTYPE if unresolved else (dtype or UNKNOWN_DTYPE),
                 cache_dir=cfg.get("roofline_cache_dir"), refresh=refresh_roofline, console=con,
             )
-            roofline_peaks = prepared.peaks
-            peaks_by_dtype = prepared.peaks_by_dtype
         except RuntimeError as exc:
             con.print(f"  [yellow]Roofline benchmark skipped: {exc}[/yellow]")
     else:
         con.print("[bold]Step 3:[/bold] Roofline benchmark [dim](skipped)[/dim]")
 
-    if roofline_peaks:
+    if roofline:
+        roofline_peaks = roofline.peaks
+        peaks_by_dtype = roofline.peaks_by_dtype
         con.print(
             f"  HBM BW: {roofline_peaks.peak_bw_tbps.get('hbm', 0):.2f} TB/s, "
             f"MFMA: {roofline_peaks.peak_compute_tflops.get('mfma', 0):.1f} TFLOPS, "
@@ -729,39 +591,134 @@ def run_profile(
 
     iteration_ids = None
     kernel_cv_map: dict[str, KernelCV] = {}
-    if analysis_results and sample_dispatches > 0:
+    if analysis_results:
         con.print("[bold]Step 3b:[/bold] Dispatch analysis...")
         iteration_ids, kernel_cv_map = _compute_dispatch_sample(
             analysis_results, kernel_names, sample_dispatches, con,
         )
 
-    con.print("[bold]Step 4:[/bold] Profiling kernels...")
-    kernel_regex = build_kernel_regex(kernel_names)
-    profile_output = os.path.join(output_dir, "profile")
-
-    import time as _time
-    t_profile_start = _time.time()
-    success, stderr = run_rocprofv3(
-        rocprofv3_path, profile_output, cset.counters, kernel_regex,
-        user_command, console=con, iteration_ids=iteration_ids,
-        workload_timeout=workload_timeout,
-        workload_idle_timeout=workload_idle_timeout,
+    region_contexts = cfg.get("region_contexts") or {}
+    regions = cfg.get("expected_regions") or region_contexts.keys()
+    return _ProfilePlan(
+        profiler=profiler, gpu=gpu, counters=counter_plan, roofline=roofline, output_dir=output_dir,
+        kernel_names=tuple(kernel_names), kernel_regex=build_kernel_regex(kernel_names), kernel_dtypes=pkd,
+        detected_dtype=UNKNOWN_DTYPE if unresolved else (dtype or UNKNOWN_DTYPE),
+        observed_dtypes=tuple(observed_dtypes),
+        sample_dispatches=sample_dispatches, iteration_ids=tuple(iteration_ids) if iteration_ids else None,
+        kernel_cv=kernel_cv_map,
+        kineto_collection=analysis_results is None and not region_contexts and cfg.get("kineto_collection", True),
+        expected_regions=frozenset(regions) if regions else None,
+        region_contexts=region_contexts,
+        requirements=add_canonical_aliases(dict(requirements)), graph_plan_dir=cfg.get("graph_plan_dir"),
     )
-    profiling_duration = _time.time() - t_profile_start
+
+
+def _collect_profile(
+    plan: _ProfilePlan, user_command: list[str], *, con: Console,
+    workload_timeout: float, workload_idle_timeout: float,
+) -> float:
+    """Run the original command once under the prepared profiler and return its elapsed seconds."""
+    from profilelens.profile.rocprofv3 import run_profile as run_rocprofv3
+
+    con.print("[bold]Step 4:[/bold] Profiling kernels...")
+    started = time.monotonic()
+    success, stderr = run_rocprofv3(
+        plan.profiler, plan.profile_output, plan.counters.counter_set.counters, plan.kernel_regex,
+        user_command, console=con, iteration_ids=list(plan.iteration_ids) if plan.iteration_ids else None,
+        workload_timeout=workload_timeout, workload_idle_timeout=workload_idle_timeout,
+        kineto_collection=plan.kineto_collection, graph_plan_dir=plan.graph_plan_dir,
+    )
+    duration = time.monotonic() - started
     if not success:
         con.print(f"[bold red]Profiling failed:[/bold red] {stderr[:500]}")
         raise RuntimeError(f"rocprofv3 failed: {stderr[:500]}")
+    con.print(f"  Profiling completed in {duration:.1f}s")
+    return duration
 
-    con.print(f"  Profiling completed in {profiling_duration:.1f}s")
 
+def _timed_rows(aggregates, queries, selected, *, trace_order: bool):
+    """Compare dispatch populations by symbol without pairing individual launches."""
+    if queries is None:
+        for aggregate in aggregates:
+            yield aggregate, None, None
+        return
+
+    trace = trace_timings(queries, samples_for=set(selected))
+    by_symbol = {}
+    for name, timing in trace.items():
+        key = replay_key(name)
+        by_symbol[key] = None if key in by_symbol else timing
+    variants = Counter(replay_key(row.kernel_name) for row in aggregates)
+    order = {replay_key(name): index for index, name in enumerate(trace if trace_order else selected)}
+
+    def position(row):
+        return (order.get(replay_key(row.kernel_name), len(order)), row.kernel_name, row.shape_sig, row.variant_sig)
+
+    for row in sorted(aggregates, key=position):
+        key = replay_key(row.kernel_name)
+        timing = by_symbol.get(key)
+        if not timing or not timing.dispatch_count or timing.avg_us <= 0:
+            yield row, None, "Original trace timing unavailable or ambiguous"
+        elif variants[key] > 1:
+            yield row, None, "Multiple variants share the original symbol timing"
+        else:
+            # Per-rank counts include unsampled launches. The aggregate count averages ranks.
+            counts = sorted(rank.dispatch_count for rank in row.per_rank) or [row.dispatch_count]
+            replayed = sum(counts)
+            issue = None
+            if timing.dispatch_count != replayed:
+                issue = f"Dispatch count differs (trace {timing.dispatch_count}, replay {replayed})"
+            elif timing.rank_counts and timing.rank_counts != tuple(counts):
+                issue = "Dispatch counts differ across ranks"
+            yield row, timing, issue
+
+
+def _finalize_profile(
+    plan: _ProfilePlan, profiling_duration: float, *,
+    analysis_results: list[QueryResult] | None, con: Console,
+) -> ProfilingResult:
+    """Read the collected dispatches and compute per-kernel and per-region metrics."""
+    from profilelens.profile.dtype_detect import UNKNOWN_DTYPE, refine_dtype_with_measurement
+    from profilelens.profile.metrics import compute_kernel_metrics
+    from profilelens.profile.planning import missing_families
+    from profilelens.profile.roofline import kernel_roofline_peaks
+    from profilelens.profile import parser
+
+    profile_output, gpu = plan.profile_output, plan.gpu
+    roofline_peaks = plan.roofline.peaks if plan.roofline else None
+    peaks_by_dtype = plan.roofline.peaks_by_dtype if plan.roofline else {}
     con.print("[bold]Step 5:[/bold] Computing metrics...")
-    aggregated = parse_and_aggregate(
-        profile_output, sample_iteration_ids=iteration_ids
-    )
+    if plan.kineto_collection:
+        aggregated, region_aggs = parser.parse_profile_views(profile_output, sample_iteration_ids=plan.iteration_ids)
+    else:
+        # Only closed replay ranges can contribute to either view.
+        try:
+            aggregated, region_aggs = parser.parse_standalone_regions(
+                profile_output, sample_iteration_ids=plan.iteration_ids,
+                kernel_names=plan.kernel_names, counters=plan.counters.counter_set.counters,
+            )
+        except ValueError as error:
+            raise RuntimeError(f"Invalid counter regions: {error}") from error
+        if plan.expected_regions is not None and plan.expected_regions != set(region_aggs):
+            raise RuntimeError(
+                f"Counter regions do not match the trace. Expected {sorted(plan.expected_regions)}, "
+                f"found {sorted(region_aggs)}."
+            )
 
     profiled = [a for a in aggregated if a.avg_counters]
+    if not plan.kineto_collection:
+        if not plan.iteration_ids:
+            # Check the union because a kernel may appear in only one region.
+            measured = {boundary_kernel_name(row.kernel_name) for row in profiled}
+            missing = [name for name in plan.kernel_names if boundary_kernel_name(name) not in measured]
+            if missing:
+                raise RuntimeError("No counter measurements for selected kernels: " + ", ".join(missing))
+        if not profiled:
+            raise RuntimeError("No measured dispatches for the selected kernels in the replay regions")
     unprofiled_count = len(aggregated) - len(profiled)
     if not profiled:
+        if plan.kernel_regex:
+            _raise_if_namespace_mismatch({row.kernel_name for row in aggregated if row.kernel_name}, plan.kernel_names)
         profiled = aggregated
     con.print(
         f"  Parsed {len(profiled)} profiled kernels"
@@ -772,95 +729,99 @@ def run_profile(
         profile_output, _write_rank_breakdown(profiled, profile_output, con), con
     )
 
-    if kernel_regex and not any(a.avg_counters for a in aggregated):
-        _raise_if_namespace_mismatch(profile_output, kernel_names)
-
-    if not profiled and analysis_results:
-        from profilelens.profile.parser import AggregatedKernel
-        for r in analysis_results:
-            if r.label == "Aggregate Time per Kernel Name" and r.rows:
-                for row in r.rows[:top_k]:
-                    name = row.get("name", "")
-                    if not name:
-                        continue
-                    profiled.append(AggregatedKernel(
-                        kernel_name=name,
-                        dispatch_count=row.get("count", 0) or 0,
-                        total_duration_ns=int((row.get("total_ms", 0) or 0) * 1e6),
-                        avg_duration_ns=(row.get("avg_ms", 0) or 0) * 1e6,
-                        avg_counters={},
-                        total_counters={},
-                    ))
-                break
-        if profiled:
-            con.print(
-                f"  [yellow]No PMC CSVs from rocprofv3 — falling back to Phase 1 "
-                f"trace data for top-{len(profiled)} kernels[/yellow]"
-            )
-
-    def _profiles_from(aggs: list) -> list[KernelProfile]:
+    def _profiles_from(aggs, queries, mismatched_cycles=()) -> list[KernelProfile]:
         out: list[KernelProfile] = []
-        for agg in aggs:
-            kdt, ksrc = lookup_kernel(pkd, agg.kernel_name, (UNKNOWN_DTYPE, "unresolved"))
-            kpeak = peaks_by_dtype.get(kdt)
-            if kpeak is None and roofline_peaks is not None:
-                from profilelens.dtypes import RooflinePeaks
-                kpeak = RooflinePeaks(gpu.model, kdt,
-                                     peak_bw_tbps=roofline_peaks.peak_bw_tbps)
+        for agg, timing, issue in _timed_rows(aggs, queries, plan.kernel_names, trace_order=bool(plan.region_contexts)):
+            name = agg.kernel_name
+            if not issue and replay_key(name) in mismatched_cycles:
+                issue = "Original and counter dispatch populations differ within a recording cycle"
+            evidence = lookup_kernel(plan.kernel_dtypes, name, (UNKNOWN_DTYPE, "unresolved"))
+            required = lookup_kernel(plan.requirements, name, ())
+            missing = missing_families(required, agg.avg_counters)
+            dtype, source, mix = refine_dtype_with_measurement(name, evidence, agg.avg_counters)
+            if missing:
+                dtype, source = evidence
+                mix = {}
+            peaks = kernel_roofline_peaks(dtype, mix, peaks_by_dtype, roofline_peaks)
             out.append(compute_kernel_metrics(
-                agg, kpeak, kdt, gpu_info=gpu, dtype_source=ksrc,
+                agg, peaks, dtype, gpu_info=gpu, dtype_source=source, missing_families=missing,
+                original_trace=timing, timing_issue=issue,
+                dtype_evidence="/".join(evidence) if (dtype, source) != evidence else "",
+                mfma_roof_weights=mix if dtype == "MIXED" else None,
             ))
         return out
 
-    kernel_profiles: list[KernelProfile] = _profiles_from(profiled)
-
-    from profilelens.profile.parser import parse_and_aggregate_regions
     per_region_kernels: dict[str, tuple[KernelProfile, ...]] = {}
-    region_aggs = parse_and_aggregate_regions(
-        profile_output, sample_iteration_ids=iteration_ids
-    )
     if len(region_aggs) > 1:
         for rname, raggs in region_aggs.items():
             rprofiled = [a for a in raggs if a.avg_counters] or raggs
-            per_region_kernels[rname] = tuple(_profiles_from(rprofiled))
+            context = plan.region_contexts.get(rname, [] if analysis_results is not None else None)
+            per_region_kernels[rname] = tuple(_profiles_from(rprofiled, context))
         con.print(f"  Per-scenario regions detected: {', '.join(sorted(per_region_kernels))}")
 
-    if analysis_results:
-        from profilelens.profile.bottleneck import compute_headroom
-        trace_ctx = _build_trace_context_map(analysis_results)
-        scored: list[tuple[float, KernelProfile]] = []
-        for kp in kernel_profiles:
-            tc = lookup_kernel(trace_ctx, kp.kernel_name, {})
-            e2e = tc.get("e2e_pct", 0.0)
-            hr = compute_headroom(kp.mfma_util_pct, kp.bw_util_pct, kp.bottleneck, e2e)
-            score = hr.priority_score if hr.priority_score >= 0 else e2e / 100.0
-            scored.append((score, kp))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        kernel_profiles = [kp for _, kp in scored]
-        con.print("  Re-ranked by optimization priority (headroom x e2e weight)")
+    # Opposite count changes in different cycles can cancel in the pooled totals.
+    mismatched = {replay_key(k.kernel_name) for rows in per_region_kernels.values()
+                  for k in rows if plan.region_contexts and k.timing_issue}
+    kernel_profiles = _profiles_from(profiled, analysis_results, mismatched)
 
     return ProfilingResult(
         gpu_arch=gpu.arch,
         gpu_model=gpu.model,
-        detected_dtype=UNKNOWN_DTYPE if unresolved else (dtype or UNKNOWN_DTYPE),
+        detected_dtype=plan.detected_dtype,
         kernels=tuple(kernel_profiles),
         roofline_peaks=roofline_peaks,
-        observed_dtypes=tuple(observed_dtypes or ()),
+        observed_dtypes=plan.observed_dtypes,
         peaks_by_dtype=peaks_by_dtype,
         per_region_kernels=per_region_kernels,
-        counter_set_name=cset.name,
-        output_dir=output_dir,
+        counter_set_name=plan.counters.counter_set.name,
+        counter_selection=plan.counters.selection,
+        output_dir=plan.output_dir,
         profiling_duration_s=round(profiling_duration, 1),
         kernel_cv={name: {"cv_pct": cv.cv_pct, "mean_us": cv.mean_us,
                           "min_us": cv.min_us, "max_us": cv.max_us,
                           "high_cv": cv.high_cv, "count": cv.count,
                           "is_collective": cv.is_collective}
-                   for name, cv in kernel_cv_map.items()},
-        sample_iteration_ids=tuple(iteration_ids or ()),
-        sample_dispatches_per_kernel=sample_dispatches,
+                   for name, cv in plan.kernel_cv.items()},
+        sample_iteration_ids=plan.iteration_ids or (),
+        sample_dispatches_per_kernel=plan.sample_dispatches,
         phase2_workload_s=round(profiling_duration, 1),
-        counters_used=tuple(cset.counters),
-        counter_dtype_hints=tuple(hints),
-        counter_dtypes=tuple(coverage if not custom_counters else ()),
-        unresolved_kernels=tuple(unresolved),
+        counters_used=plan.counters.counter_set.counters,
+        counter_dtype_hints=plan.counters.dtype_hints,
+        counter_dtypes=plan.counters.dtype_coverage,
+        unresolved_kernels=tuple(dict.fromkeys(kernel.kernel_name for kernel in kernel_profiles
+                                                if kernel.detected_dtype == UNKNOWN_DTYPE)),
     )
+
+
+def run_profile(
+    kernel_names: list[str],
+    user_command: list[str],
+    dtype: str | None = None,
+    *,
+    custom_counters: list[str] | None = None,
+    counter_dtype_hints: list[str] | None = None,
+    run_roofline: bool = True,
+    refresh_roofline: bool = False,
+    output_dir: str = "./profilelens_run",
+    sample_dispatches: int = 10,
+    analysis_results: list[QueryResult] | None = None,
+    console: Console | None = None,
+    profiling_config: dict[str, Any] | None = None,
+    per_kernel_dtype: dict[str, tuple[str, str]] | None = None,
+    observed_dtypes: list[str] | None = None,
+    workload_timeout: float = 0.0,
+    workload_idle_timeout: float = 1800.0,
+) -> ProfilingResult:
+    """Prepare one standalone profile, collect the counters, then analyze the saved output."""
+    con = console or Console()
+    plan = _prepare_profile(
+        kernel_names, dtype=dtype, observed_dtypes=observed_dtypes,
+        custom_counters=custom_counters, counter_dtype_hints=counter_dtype_hints,
+        run_roofline=run_roofline, refresh_roofline=refresh_roofline, output_dir=output_dir,
+        sample_dispatches=sample_dispatches, analysis_results=analysis_results,
+        con=con, cfg=profiling_config or {}, per_kernel_dtype=per_kernel_dtype,
+    )
+    duration = _collect_profile(
+        plan, user_command, con=con, workload_timeout=workload_timeout, workload_idle_timeout=workload_idle_timeout,
+    )
+    return _finalize_profile(plan, duration, analysis_results=analysis_results, con=con)

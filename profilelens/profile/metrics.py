@@ -1,31 +1,40 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Derive performance metrics from raw HW counters."""
+"""Derive kernel performance metrics from hardware counters."""
 
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from typing import Any
 
 from profilelens.dtypes import KernelProfile, RooflinePeaks
-from profilelens.profile.counter_sets import DRAM_REQUEST_BYTE_COUNTERS
+from profilelens.profile._worker_shim._pl_types import FLOAT_FAMILIES, mfma_suffix
+from profilelens.profile.counter_sets import (
+    DRAM_REQUEST_BYTE_COUNTERS,
+    DRAM_REQUEST_COUNT_COUNTERS,
+)
 from profilelens.profile.dtype_detect import UNKNOWN_DTYPE
+from profilelens.profile.kernel_context import KernelContext
 from profilelens.profile.parser import AggregatedKernel
 
-# Sentinel for unavailable percentages.
 UNKNOWN_UTIL_PCT = -1.0
-MFMA_FLOAT_COUNTERS = tuple(
-    f"SQ_INSTS_VALU_MFMA_MOPS_{suffix}"
-    for suffix in ("BF16", "F16", "F8", "F6F4", "F32", "F64")
-)
+MFMA_FLOAT_COUNTERS = tuple(FLOAT_FAMILIES)
 
-# Bytes/request from rocprofiler-compute rocm-7.2.4 (1600_vector_l1_data_cache.yaml).
-_CACHE_TRAFFIC_WIDTHS: dict[str, tuple[float, float, float]] = {
-    "gfx942": (128.0, 128.0, 64.0),
-    "gfx950": (128.0, 128.0, 64.0),
-}
+# ROCm 10.2 counter units from rocprofiler-sdk/config.yaml
+# https://github.com/ROCm/rocm-systems/blob/therock-10.2/projects/rocprofiler-sdk/source/share/rocprofiler-sdk/config.yaml
+_MFMA_OPS_PER_MOPS = 512  # SQ_INSTS_VALU_MFMA_MOPS_* (lines 5680, 7367)
+_DRAM_UNIT_BYTES = 32  # *_DRAM_32B_sum includes multi-unit requests (lines 10856, 10883, 11037)
+_KIB = 1024  # FETCH_SIZE and WRITE_SIZE report KiB (lines 784, 13738)
+
+# rocprofiler-compute 1600_vector_l1_data_cache.yaml, gfx942 lines 79/104 and gfx950 lines 89/114.
+# https://github.com/ROCm/rocm-systems/tree/therock-10.2/projects/rocprofiler-compute/src/rocprof_compute_soc/analysis_configs
+_CACHE_ESTIMATE_ARCHES = {"gfx942", "gfx950"}
+
+# MI300X streaming calibration (1 GiB sum/copy/add/fill, November 2026), mean bytes per read and write.
+_DRAM_REQUEST_BYTES = {"gfx942": (128, 64)}
 
 
 _COLLECTIVE_PATTERNS = (
@@ -41,19 +50,8 @@ _COLLECTIVE_PATTERNS = (
 
 
 def is_collective_kernel(name: str) -> bool:
-    """True if a kernel is a cross-device communication / collective kernel."""
-    if not name:
-        return False
-    low = name.lower()
-    return any(p in low for p in _COLLECTIVE_PATTERNS)
-
-
-def _get(counters: dict[str, float], *keys: str) -> float:
-    """Get the first matching counter value."""
-    for k in keys:
-        if k in counters:
-            return counters[k]
-    return 0.0
+    low = (name or "").lower()
+    return any(p in low for p in _COLLECTIVE_PATTERNS) or bool(re.search(r"(?<![a-z0-9])ar_ll_", low))
 
 
 def _counter_sum(counters: dict[str, float], names: tuple[str, ...]) -> float:
@@ -64,15 +62,14 @@ def _counter_sum(counters: dict[str, float], names: tuple[str, ...]) -> float:
 
 
 def compute_mfma_flops_by_family(counters: dict[str, float]) -> dict[str, float]:
-    """Operations per collected MFMA family (512 ops per MOPS unit)."""
     return {
-        name.removeprefix("SQ_INSTS_VALU_MFMA_MOPS_"): _counter_sum(counters, (name,)) * 512.0
+        mfma_suffix(name): _counter_sum(counters, (name,)) * _MFMA_OPS_PER_MOPS
         for name in MFMA_FLOAT_COUNTERS if name in counters
     }
 
 
 def compute_mfma_flops(counters: dict[str, float], dtype: str | None) -> float | None:
-    """Count only collected floating-point MFMA families; missing is not zero."""
+    """Distinguish a missing matrix counter from a measured zero."""
     families = compute_mfma_flops_by_family(counters)
     return sum(families.values()) if families else None
 
@@ -80,45 +77,55 @@ def compute_mfma_flops(counters: dict[str, float], dtype: str | None) -> float |
 def compute_valu_lane_instructions(
     counters: dict[str, float], wave_size: int | None
 ) -> float | None:
-    """Untyped full-wave lane-instruction estimate, not floating-point work."""
+    """Estimate lane instructions without assuming floating-point arithmetic."""
     if not wave_size or wave_size <= 0 or "SQ_INSTS_VALU" not in counters:
         return None
     return _counter_sum(counters, ("SQ_INSTS_VALU",)) * float(wave_size)
 
 
-def compute_hbm_bytes_by_kind(counters: dict[str, float]) -> dict[str, float]:
-    """Break down a complete SDK traffic source without inventing absent components."""
+def calibrated_dram_requests(arch: str | None) -> bool:
+    return (arch or "").lower() in _DRAM_REQUEST_BYTES
+
+
+def _hbm_traffic(counters: dict[str, float], arch: str | None) -> tuple[dict[str, float], str]:
+    """Decode a complete DRAM traffic source and identify its units."""
     if all(name in counters for name in DRAM_REQUEST_BYTE_COUNTERS):
         return {
-            kind: 32.0 * _counter_sum(counters, (name,))
+            kind: _DRAM_UNIT_BYTES * _counter_sum(counters, (name,))
             for kind, name in zip(("read", "write", "atomic"), DRAM_REQUEST_BYTE_COUNTERS)
-        }
+        }, "sdk_dram_request_32b_units"
 
-    # The SDK reports FETCH_SIZE/WRITE_SIZE in KiB.
     read = next((name for name in ("FETCH_SIZE", "FetchSize") if name in counters), None)
     write = next((name for name in ("WRITE_SIZE", "WriteSize") if name in counters), None)
-    if read is None or write is None:
-        return {}
-    return {
-        "read": _counter_sum(counters, (read,)) * 1024.0,
-        "write": _counter_sum(counters, (write,)) * 1024.0,
-    }
+    if read and write:
+        return {
+            "read": _counter_sum(counters, (read,)) * _KIB,
+            "write": _counter_sum(counters, (write,)) * _KIB,
+        }, "sdk_fetch_write_kib"
+
+    arch = (arch or "").lower()
+    sizes = _DRAM_REQUEST_BYTES.get(arch)
+    if sizes and all(name in counters for name in DRAM_REQUEST_COUNT_COUNTERS):
+        return {
+            kind: size * _counter_sum(counters, (name,))
+            for kind, size, name in zip(("read", "write"), sizes, DRAM_REQUEST_COUNT_COUNTERS)
+        }, f"sdk_dram_request_counts_{arch}_estimated"
+    return {}, "unavailable"
 
 
-def compute_hbm_bytes(
-    counters: dict[str, float], xcc_count: int | None = None
-) -> float | None:
-    """Read architecture-resolved HBM traffic from ROCprofiler-SDK metrics."""
-    components = compute_hbm_bytes_by_kind(counters)
+def compute_hbm_bytes_by_kind(
+    counters: dict[str, float], arch: str | None = None
+) -> dict[str, float]:
+    return _hbm_traffic(counters, arch)[0]
+
+
+def compute_hbm_bytes(counters: dict[str, float], arch: str | None = None) -> float | None:
+    components = compute_hbm_bytes_by_kind(counters, arch)
     return sum(components.values()) if components else None
 
 
-def memory_traffic_source(counters: dict[str, float]) -> str:
-    if all(name in counters for name in DRAM_REQUEST_BYTE_COUNTERS):
-        return "sdk_dram_request_32b_units"
-    if compute_hbm_bytes(counters) is not None:
-        return "sdk_fetch_write_kib"
-    return "unavailable"
+def memory_traffic_source(counters: dict[str, float], arch: str | None = None) -> str:
+    return _hbm_traffic(counters, arch)[1]
 
 
 def _ratio(numerator: float | None, denominator: float | None) -> float | None:
@@ -130,43 +137,27 @@ def _ratio(numerator: float | None, denominator: float | None) -> float | None:
 def compute_l2_bytes(
     counters: dict[str, float], arch: str | None = None
 ) -> float | None:
-    """Return bytes transferred into L2."""
     for key in ("L2_BYTES", "L2Bytes"):
         if key in counters:
             return counters[key]
-    widths = _CACHE_TRAFFIC_WIDTHS.get((arch or "").lower())
-    if widths is None:
+    if (arch or "").lower() not in _CACHE_ESTIMATE_ARCHES:
         return None
-    required = ("TCP_TCC_READ_REQ_sum", "TCP_TCC_WRITE_REQ_sum")
-    if all(key in counters for key in required):
-        _, read_bytes, write_bytes = widths
-        read_requests = counters["TCP_TCC_READ_REQ_sum"]
-        write_requests = sum(
-            _get(counters, key)
-            for key in (
-                "TCP_TCC_WRITE_REQ_sum",
-                "TCP_TCC_ATOMIC_WITH_RET_REQ_sum",
-                "TCP_TCC_ATOMIC_WITHOUT_RET_REQ_sum",
-            )
-        )
-        return max(read_requests * read_bytes + write_requests * write_bytes, 0.0)
-    return None
+    if "TCP_TCC_READ_REQ_sum" not in counters or "TCP_TCC_WRITE_REQ_sum" not in counters:
+        return None
+    writes = ("TCP_TCC_WRITE_REQ_sum", "TCP_TCC_ATOMIC_WITH_RET_REQ_sum", "TCP_TCC_ATOMIC_WITHOUT_RET_REQ_sum")
+    read_count = _counter_sum(counters, ("TCP_TCC_READ_REQ_sum",))
+    write_count = _counter_sum(counters, tuple(key for key in writes if key in counters))
+    return 128 * read_count + 64 * write_count
 
 
 def compute_l1_bytes(
     counters: dict[str, float], arch: str | None = None
 ) -> float | None:
-    """Return bytes presented to L1."""
     for key in ("L1_BYTES", "L1Bytes"):
         if key in counters:
             return counters[key]
-    widths = _CACHE_TRAFFIC_WIDTHS.get((arch or "").lower())
-    if widths is not None and "TCP_TOTAL_CACHE_ACCESSES_sum" in counters:
-        l1_access_bytes, _, _ = widths
-        return max(
-            counters["TCP_TOTAL_CACHE_ACCESSES_sum"] * l1_access_bytes,
-            0.0,
-        )
+    if (arch or "").lower() in _CACHE_ESTIMATE_ARCHES and "TCP_TOTAL_CACHE_ACCESSES_sum" in counters:
+        return 128 * _counter_sum(counters, ("TCP_TOTAL_CACHE_ACCESSES_sum",))
     return None
 
 
@@ -178,7 +169,7 @@ def _cache_bytes_source(
 ) -> str:
     if any(key in counters for key in sdk_keys):
         return "sdk"
-    if arch.lower() in _CACHE_TRAFFIC_WIDTHS and all(
+    if arch.lower() in _CACHE_ESTIMATE_ARCHES and all(
         key in counters for key in raw_keys
     ):
         return f"rocprofiler_compute_{arch.lower()}_estimated"
@@ -192,7 +183,7 @@ def _bounded_pct(numerator: float, denominator: float) -> float:
 
 
 def compute_l1_hit_rate(counters: dict[str, float]) -> tuple[float, str]:
-    """Return L1 hit percentage and counter value."""
+    """Return the L1 hit percentage and its source."""
     direct = ("TCP_TOTAL_CACHE_ACCESSES_sum", "TCP_CACHE_MISS")
     if all(name in counters for name in direct):
         total = _counter_sum(counters, (direct[0],))
@@ -221,7 +212,7 @@ def compute_l1_hit_rate(counters: dict[str, float]) -> tuple[float, str]:
 
 
 def compute_l2_hit_rate(counters: dict[str, float]) -> tuple[float, str]:
-    """Return L2 hit percentage and SDK/raw/estimated value."""
+    """Return the L2 hit percentage and its source."""
     for key in ("L2CacheHit", "L2CacheHitRate"):
         if key in counters:
             return min(max(counters[key], 0.0), 100.0), "sdk"
@@ -248,18 +239,12 @@ def compute_l2_hit_rate(counters: dict[str, float]) -> tuple[float, str]:
     return UNKNOWN_UTIL_PCT, "unavailable"
 
 
-def _safe_div(num: float, den: float) -> float:
-    return num / den if den > 0 else 0.0
-
-
 def _per_dispatch_roofline(
     dispatches: "tuple[tuple[dict[str, float], int], ...]",
     dtype: str | None,
-    wave_size: int | None,
-    xcc_count: int | None,
     arch: str,
 ) -> "dict[str, float | None] | None":
-
+    """Use median per-dispatch rates for direct counter profiles."""
     bws: list[float] = []
     tfs: list[float] = []
     ai_hbm: list[float] = []
@@ -267,12 +252,12 @@ def _per_dispatch_roofline(
     ai_l1: list[float] = []
     valid_duration = False
     for counters, dur_ns in dispatches:
-        if dur_ns <= 0:
+        if dur_ns <= 0 or not math.isfinite(dur_ns):
             continue
         valid_duration = True
         dur_s = dur_ns / 1e9
         flops = compute_mfma_flops(counters, dtype)
-        hbm = compute_hbm_bytes(counters, xcc_count)
+        hbm = compute_hbm_bytes(counters, arch)
         l2 = compute_l2_bytes(counters, arch)
         l1 = compute_l1_bytes(counters, arch)
         if hbm is not None:
@@ -296,38 +281,89 @@ def _per_dispatch_roofline(
     }
 
 
+def roofline_metrics(
+    name: str,
+    dtype: str | None,
+    tflops: float | None,
+    tbps: float | None,
+    mfma_roof: float | None,
+    hbm_roof: float | None,
+    *,
+    work: float | None,
+    traffic: float | None,
+) -> tuple[float, float, str, list[str]]:
+    """Evaluate aggregate rates against the measured reference peaks."""
+    from profilelens.profile.bottleneck import classify_bottleneck
+
+    if is_collective_kernel(name):
+        return UNKNOWN_UTIL_PCT, UNKNOWN_UTIL_PCT, "COLLECTIVE", []
+    compute = (100.0 * tflops / mfma_roof if dtype and dtype != UNKNOWN_DTYPE
+               and tflops is not None and mfma_roof and mfma_roof > 0 else UNKNOWN_UTIL_PCT)
+    memory = (100.0 * tbps / hbm_roof if tbps is not None and hbm_roof and hbm_roof > 0
+              else UNKNOWN_UTIL_PCT)
+    category = classify_bottleneck(compute, memory) if work and traffic else "UNKNOWN"
+    warnings = []
+    if memory > 100.0:
+        warnings.append(
+            f"HBM bandwidth {tbps:.2f} TB/s is {memory:.1f}% of the reference peak "
+            f"{hbm_roof:.2f} TB/s: this reference cannot establish memory headroom for this row."
+        )
+    if compute > 100.0:
+        warnings.append(
+            f"Matrix throughput {tflops:.0f} TFLOP/s is {compute:.1f}% of the {dtype} "
+            f"reference peak {mfma_roof:.0f} TFLOP/s: the compute ceiling or the dtype is wrong."
+        )
+    return compute, memory, category, warnings
+
+
 def compute_kernel_metrics(
     kernel: AggregatedKernel,
     roofline_peaks: RooflinePeaks | None,
     dtype: str | None,
     gpu_info: Any = None,
     dtype_source: str = "global",
+    dtype_evidence: str = "",
+    mfma_roof_weights: dict[str, float] | None = None,
+    *, missing_families: tuple[str, ...] = (),
+    original_trace: KernelContext | None = None,
+    timing_issue: str | None = None,
 ) -> KernelProfile:
-    """Compute all derived metrics for an aggregated kernel."""
+    """Use original trace time for two-pass rates and counter timing only for direct profiles."""
     c = kernel.avg_counters
     has_counter_data = bool(c)
-    dur_ns = kernel.avg_duration_ns
-    dur_s = dur_ns / 1e9 if dur_ns > 0 else None
+    direct = original_trace is None and timing_issue is None
+    if direct:
+        avg_us = kernel.avg_duration_ns / 1000.0
+        total_us = kernel.total_duration_ns / 1000.0
+        count = kernel.dispatch_count
+        duration_samples_us = tuple(
+            duration_ns / 1000.0 for _, duration_ns in kernel.dispatches
+            if math.isfinite(duration_ns) and duration_ns > 0
+        )
+    elif original_trace is not None:
+        avg_us = original_trace.avg_us if original_trace.dispatch_count else None
+        total_us = original_trace.total_ms * 1000.0
+        count = original_trace.dispatch_count
+        duration_samples_us = original_trace.duration_samples_us
+    else:
+        avg_us = total_us = None
+        count = None
+        duration_samples_us = ()
+    dur_s = avg_us / 1e6 if not timing_issue and avg_us and avg_us > 0 else None
 
     wave_size = getattr(gpu_info, "wave_size", 0) if gpu_info else 0
-    xcc_count = getattr(gpu_info, "xcc_count", 0) if gpu_info else 0
     arch = getattr(gpu_info, "arch", "") if gpu_info else ""
-    mfma_flops = compute_mfma_flops(c, dtype)
     mfma_families = compute_mfma_flops_by_family(c)
+    mfma_flops = sum(mfma_families.values()) if mfma_families and not missing_families else None
     mfma_fractions = ({family: operations / mfma_flops
                        for family, operations in mfma_families.items()}
                       if mfma_flops is not None and mfma_flops > 0 else {})
-    duration_samples_us = tuple(
-        duration_ns / 1000.0
-        for _counters, duration_ns in getattr(kernel, "dispatches", ())
-        if math.isfinite(duration_ns) and duration_ns > 0
-    )
     valu_lane_instructions = compute_valu_lane_instructions(c, wave_size)
-    # Untyped VALU counts are not FP work.
     valu_flops = None
     total_flops = mfma_flops
 
-    hbm_bytes = compute_hbm_bytes(c, xcc_count)
+    hbm_components, hbm_source = _hbm_traffic(c, arch)
+    hbm_bytes = sum(hbm_components.values()) if hbm_components else None
     l2_bytes = compute_l2_bytes(c, arch)
     l1_bytes = compute_l1_bytes(c, arch)
     l2_bytes_source = _cache_bytes_source(
@@ -351,9 +387,7 @@ def compute_kernel_metrics(
     achieved_tflops = _ratio(_ratio(total_flops, dur_s), 1e12)
     achieved_bw_tbps = _ratio(achieved_bw, 1e12)
 
-    _pd = _per_dispatch_roofline(
-        getattr(kernel, "dispatches", ()), dtype, wave_size, xcc_count, arch
-    )
+    _pd = _per_dispatch_roofline(kernel.dispatches, dtype, arch) if direct else None
     if _pd is not None:
         ai_hbm = _pd["ai_hbm"]
         ai_l2 = _pd["ai_l2"]
@@ -362,147 +396,63 @@ def compute_kernel_metrics(
         achieved_tflops = _pd["achieved_tflops"]
         achieved_bw_tbps = _ratio(achieved_bw, 1e12)
 
-    if roofline_peaks is not None:
-        peak_bw_tbps = roofline_peaks.peak_bw_tbps.get("hbm", 0.0)
-        peak_mfma_tflops = roofline_peaks.peak_compute_tflops.get("mfma", 0.0)
-        peak_bw = peak_bw_tbps * 1e12
-        peak_tflops = peak_mfma_tflops * 1e12
-    else:
-        peak_bw = 0.0
-        peak_tflops = 0.0
+    if missing_families:
+        # Missing matrix families invalidate FLOP totals but leave bandwidth usable.
+        ai_hbm = ai_l2 = ai_l1 = achieved_tflops = None
+        if not dtype_evidence and dtype and dtype != UNKNOWN_DTYPE:
+            dtype_evidence = f"{dtype}/{dtype_source}"
+        dtype = UNKNOWN_DTYPE
+        dtype_source = "partial_matrix_coverage"
+        mfma_roof_weights = None
 
-    if dtype == UNKNOWN_DTYPE:
-        peak_tflops = 0.0
-    if achieved_tflops is not None and peak_tflops > 0:
-        mfma_util = achieved_tflops * 1e12 / peak_tflops * 100.0
-    else:
-        mfma_util = UNKNOWN_UTIL_PCT
-    if achieved_bw is not None and peak_bw > 0:
-        bw_util = achieved_bw / peak_bw * 100.0
-    else:
-        bw_util = UNKNOWN_UTIL_PCT
+    peak_bw = roofline_peaks.peak_bw_tbps.get("hbm", 0.0) if roofline_peaks else 0.0
+    peak_tflops = (roofline_peaks.peak_compute_tflops.get("mfma", 0.0)
+                   if roofline_peaks and dtype and dtype != UNKNOWN_DTYPE else 0.0)
+    mfma_util, bw_util, bottleneck, calibration_warnings = roofline_metrics(
+        kernel.kernel_name, dtype, achieved_tflops, achieved_bw_tbps, peak_tflops, peak_bw,
+        work=mfma_flops, traffic=hbm_bytes,
+    )
 
     valu_busy_pct = c.get("VALUBusy", UNKNOWN_UTIL_PCT)
     valu_lane_utilization_pct = c.get("VALUUtilization", UNKNOWN_UTIL_PCT)
-    wave_cycles = _get(c, "SQ_WAVE_CYCLES")  # per-SE sum, units of 4 cycles
+    # Wait and wave counters share quad-cycle units (config.yaml lines 6753, 7256).
+    wave_cycles = c.get("SQ_WAVE_CYCLES", 0.0)
     occupancy = c.get("OccupancyPercent", UNKNOWN_UTIL_PCT)
 
     l1_hit, l1_hit_source = compute_l1_hit_rate(c)
     l2_hit, l2_hit_source = compute_l2_hit_rate(c)
 
-    stall_issue = -1.0
-    stall_vmem = -1.0
-    stall_lds = -1.0
+    def wait_pct(counter: str) -> float:
+        return _bounded_pct(c[counter], wave_cycles) if counter in c else UNKNOWN_UTIL_PCT
+
+    stall_issue = wait_pct("SQ_WAIT_INST_ANY")
+    stall_vmem = wait_pct("SQ_WAIT_INST_VMEM")
+    stall_lds = wait_pct("SQ_WAIT_INST_LDS")
     dominant_stall = "N/A"
-    issue_raw = _get(c, "SQ_WAIT_INST_ANY")
-    vmem_raw = _get(c, "SQ_WAIT_INST_VMEM")
-    lds_raw = _get(c, "SQ_WAIT_INST_LDS")
-    if "SQ_WAIT_INST_ANY" in c and wave_cycles > 0:
-        stall_issue = _bounded_pct(issue_raw, wave_cycles)
-    if "SQ_WAIT_INST_VMEM" in c and wave_cycles > 0:
-        stall_vmem = _bounded_pct(vmem_raw, wave_cycles)
-    if "SQ_WAIT_INST_LDS" in c and wave_cycles > 0:
-        stall_lds = _bounded_pct(lds_raw, wave_cycles)
 
     if stall_vmem >= 0 and stall_lds >= 0:
         stall_source = "vmem_lds"
-        if stall_vmem >= stall_lds:
-            dominant_stall = f"VMEM {stall_vmem:.0f}%"
-        else:
-            dominant_stall = f"LDS {stall_lds:.0f}%"
+        dominant_stall = "VMEM" if stall_vmem >= stall_lds else "LDS"
     elif stall_issue >= 0:
         stall_source = "total_issue_lds" if stall_lds >= 0 else "total_issue"
-        dominant_stall = f"Issue wait {stall_issue:.0f}%"
-        if stall_lds >= 0:
-            dominant_stall += f" (LDS {stall_lds:.0f}% subset)"
+        dominant_stall = "Issue wait"
     elif stall_lds >= 0:
         stall_source = "lds_only"
-        dominant_stall = f"LDS {stall_lds:.0f}% (VMEM N/A)"
+        dominant_stall = "LDS"
     else:
         stall_source = "unavailable"
 
-    from profilelens.profile.bottleneck import classify_bottleneck, generate_gap_hints
-    if is_collective_kernel(kernel.kernel_name):
-        # The single-GPU roofline does not apply to collectives.
-        bottleneck = "COLLECTIVE"
-        mfma_util = UNKNOWN_UTIL_PCT
-        bw_util = UNKNOWN_UTIL_PCT
-        nr = getattr(kernel, "n_ranks", 1)
-        hints = [
-            "Cross-device collective/communication kernel — not scored against "
-            "the single-GPU roofline (XGMI/network bound). %-of-peak is N/A.",
-        ]
-        if nr > 1:
-            per_rank = getattr(kernel, "per_rank", ())
-            durs = [r.avg_duration_ns for r in per_rank if r.avg_duration_ns > 0]
-            if len(durs) >= 2 and min(durs) > 0 and max(durs) / min(durs) >= 2.0:
-                hints.append(
-                    f"Per-rank duration imbalance {min(durs)/1000:.1f}–"
-                    f"{max(durs)/1000:.1f} us across {nr} ranks -> likely "
-                    "load imbalance / sync wait upstream, not the collective itself."
-                )
-    elif not has_counter_data:
-        bottleneck = "UNKNOWN"
-        hints = [
-            "No HW counter data collected for this kernel — rocprofv3 likely "
-            "dropped PMC samples. Re-run with rocprofv3 wrapping `vllm serve` "
-            "directly to capture counters.",
-        ]
-    elif dtype == UNKNOWN_DTYPE:
-        bottleneck = "UNKNOWN"
-        hints = [
-            "Compute dtype is unresolved. Collected MFMA counters describe selected "
-            "instruction families, not necessarily all arithmetic; no datatype-specific "
-            "compute utilization, bottleneck or optimization headroom is inferred.",
-        ]
-    elif (mfma_util >= 0 and bw_util >= 0 and mfma_flops is not None
-          and mfma_flops > 0 and hbm_bytes is not None and hbm_bytes > 0):
-        bottleneck = classify_bottleneck(mfma_util, bw_util)
-        hints = generate_gap_hints(
-            mfma_util, bw_util, occupancy, l1_hit, l2_hit,
-            stall_vmem, stall_lds, stall_issue,
-        )
-    else:
-        bottleneck = "UNKNOWN"
-        if mfma_flops is None:
-            hints = [
-                "No floating-point MFMA-family counter was collected. Matrix "
-                "FLOPs and arithmetic intensity are unavailable, not measured zeros."
-            ]
-        elif mfma_flops == 0:
-            hints = [
-                "Collected floating-point MFMA counters are zero. A matrix "
-                "roofline does not classify this sample's unmeasured vector or "
-                "memory work. Measured bandwidth remains independently available."
-            ]
-        elif hbm_bytes is None:
-            hints = [
-                "Complete SDK memory-traffic counters were not collected. Memory "
-                "bytes, bandwidth and arithmetic intensity are unavailable."
-            ]
-        elif roofline_peaks is not None and peak_bw > 0 and hbm_bytes <= 0:
-            hints = [
-                "No positive HBM traffic was reported for this kernel sample — "
-                "bandwidth utilization and roofline classification are N/A."
-            ]
-        else:
-            hints = [
-                "Empirical roofline peaks unavailable — re-run without --no-roofline "
-                "to enable utilization metrics."
-            ]
-
-    if mfma_flops is not None:
-        hints.append(
-            "Matrix FLOPs sum only collected floating-point MFMA families and "
-            "include executed tile work. Uncollected families and other arithmetic "
-            "are not measured; untyped VALU lane-instruction estimates are excluded."
-        )
-
+    classification_basis = "mfma_and_memory" if bottleneck not in ("UNKNOWN", "COLLECTIVE") else None
+    rate_source = None
+    if has_counter_data and (dur_s or (direct and duration_samples_us)):
+        rate_source = "counter_run" if direct else "original_trace"
     return KernelProfile(
-        kernel_name=kernel.kernel_name,
-        dispatch_count=kernel.dispatch_count,
-        avg_duration_us=kernel.avg_duration_ns / 1000.0,
-        total_duration_us=kernel.total_duration_ns / 1000.0,
+        kernel_name=original_trace.kernel_name if original_trace else kernel.kernel_name,
+        dispatch_count=count,
+        avg_duration_us=avg_us,
+        total_duration_us=total_us,
+        counter_dispatch_count=len(kernel.dispatches) or (kernel.dispatch_count if has_counter_data else 0),
+        timing_issue=timing_issue,
         detected_dtype=dtype or "mixed",
         mfma_flops=mfma_flops,
         valu_flops=valu_flops,
@@ -515,31 +465,31 @@ def compute_kernel_metrics(
         ai_l1=ai_l1,
         achieved_bw_tbps=achieved_bw_tbps,
         achieved_tflops=achieved_tflops,
-        mfma_util_pct=round(mfma_util, 1),
-        bw_util_pct=round(bw_util, 1),
-        occupancy_pct=round(occupancy, 1),
-        l1_hit_rate_pct=round(l1_hit, 1) if l1_hit >= 0 else UNKNOWN_UTIL_PCT,
-        l2_hit_rate_pct=round(l2_hit, 1) if l2_hit >= 0 else UNKNOWN_UTIL_PCT,
+        mfma_util_pct=mfma_util,
+        bw_util_pct=bw_util,
+        occupancy_pct=occupancy,
+        l1_hit_rate_pct=l1_hit,
+        l2_hit_rate_pct=l2_hit,
         bottleneck=bottleneck,
         l1_hit_rate_source=l1_hit_source,
         l2_hit_rate_source=l2_hit_source,
         l1_bytes_source=l1_bytes_source,
         l2_bytes_source=l2_bytes_source,
-        valu_busy_pct=round(valu_busy_pct, 1) if valu_busy_pct >= 0 else -1.0,
-        valu_lane_utilization_pct=(
-            round(valu_lane_utilization_pct, 1) if valu_lane_utilization_pct >= 0 else -1.0
-        ),
+        valu_busy_pct=valu_busy_pct,
+        valu_lane_utilization_pct=valu_lane_utilization_pct,
         valu_lane_instructions=valu_lane_instructions,
         mfma_counter_families=tuple(name for name in MFMA_FLOAT_COUNTERS if name in c),
-        hbm_bytes_source=memory_traffic_source(c),
-        stall_issue_pct=round(stall_issue, 1) if stall_issue >= 0 else -1.0,
-        stall_vmem_pct=round(stall_vmem, 1) if stall_vmem >= 0 else -1.0,
-        stall_lds_pct=round(stall_lds, 1) if stall_lds >= 0 else -1.0,
+        hbm_bytes_source=hbm_source,
+        stall_issue_pct=stall_issue,
+        stall_vmem_pct=stall_vmem,
+        stall_lds_pct=stall_lds,
         stall_source=stall_source,
         dominant_stall=dominant_stall,
         raw_counters=dict(c),
-        gap_hints=tuple(hints),
         dtype_source=dtype_source,
+        rate_timing_source=rate_source,
+        classification_basis=classification_basis,
+        bw_util_exceeds_reference=bw_util > 100.0,
         shape_sig=kernel.shape_sig,
         variant_label=getattr(kernel, "variant_label", ""),
         median_duration_us=(statistics.median(duration_samples_us)
@@ -547,5 +497,10 @@ def compute_kernel_metrics(
         duration_samples_us=duration_samples_us,
         mfma_flops_by_family=mfma_families,
         mfma_fraction_by_family=mfma_fractions,
-        hbm_bytes_by_kind=compute_hbm_bytes_by_kind(c),
+        hbm_bytes_by_kind=hbm_components,
+        dtype_evidence=dtype_evidence,
+        missing_families=tuple(missing_families),
+        mfma_roof_tflops=peak_tflops if peak_tflops > 0 else None,
+        mfma_roof_weights=dict(mfma_roof_weights or {}),
+        calibration_warnings=tuple(calibration_warnings),
     )

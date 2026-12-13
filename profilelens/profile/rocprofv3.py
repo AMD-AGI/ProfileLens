@@ -1,16 +1,16 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Wrapper for rocprofv3 command building and execution."""
+"""Locate the profiler and run its counter tools without changing the workload runtime."""
 
 from __future__ import annotations
 
-import glob as _glob
+import contextlib
+import json
 import os
 import re
 import shutil
 import subprocess
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,9 +19,6 @@ from profilelens.profile import install_rocprof_sdk
 
 if TYPE_CHECKING:
     from rich.console import Console
-
-# Bundled region-relative librocprofiler-sdk-tool.so overlays.
-_ROCPROF_PATCH_DIR = Path(__file__).resolve().parents[2] / "rocprof-patch"
 
 
 def find_rocprofv3(config_path: str | None = None) -> str:
@@ -91,28 +88,6 @@ def gpu_info(profiler: str, device_index: int = 0) -> GpuInfo:
     return GpuInfo(arch.group().lower(), model, int(wave))
 
 
-def find_rocprofv3_avail(rocprofv3_path: str = "") -> str:
-    """Locate the ``rocprofv3-avail`` paired with the selected profiler."""
-    if rocprofv3_path:
-        sibling = Path(rocprofv3_path).resolve().with_name("rocprofv3-avail")
-        if sibling.is_file() and os.access(sibling, os.X_OK):
-            return str(sibling)
-
-    found = shutil.which("rocprofv3-avail")
-    if found:
-        return found
-
-    versioned = sorted(_glob.glob("/opt/rocm-*/bin/rocprofv3-avail"), reverse=True)
-    for candidate in (Path("/opt/rocm/bin/rocprofv3-avail"), *map(Path, versioned)):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-
-    raise RuntimeError(
-        "rocprofv3-avail not found. Install the ROCprofiler-SDK tools from the "
-        "same ROCm release as rocprofv3."
-    )
-
-
 def _parse_counter_info(output: str) -> frozenset[str]:
     return frozenset(
         match.group(1)
@@ -153,123 +128,6 @@ def counter_set_supported(
     return supported, detail
 
 
-def _read_rocprofv3_versions(rocprofv3_path: str) -> tuple[int | None, int | None, str]:
-    """Parse `rocprofv3 --version` into (sdk_soversion_major, rocm_major, raw_text)."""
-    try:
-        out = subprocess.run(
-            [rocprofv3_path, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        ).stdout
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(
-            f"could not run `{rocprofv3_path} --version`: {e}"
-        ) from e
-
-    sdk_m = re.search(r"(?m)^\s*version:\s*(\d+)\.", out)
-    rocm_m = re.search(r"(?m)^\s*rocm_version:\s*(\d+)\.", out)
-    sdk_major = int(sdk_m.group(1)) if sdk_m else None
-    rocm_major = int(rocm_m.group(1)) if rocm_m else None
-    return sdk_major, rocm_major, out
-
-
-def prepare_patched_rocprofv3(
-    rocprofv3_path: str,
-    work_dir: str,
-    console: Console | None = None,
-) -> tuple[str, str]:
-    """Use native selected-region counting (SDK >= 1.4.1) or the bundled overlay."""
-    # 1.4.1 is the first SDK with the counter-context deferral (rocm-systems #6930).
-    sdk_major, rocm_major, raw = _read_rocprofv3_versions(rocprofv3_path)
-    version_match = re.search(r"(?m)^\s*version:\s*(\d+)\.(\d+)\.(\d+)", raw)
-    sdk_version = tuple(map(int, version_match.groups())) if version_match else ()
-    if sdk_major == 1 and sdk_version >= (1, 4, 1):
-        if console:
-            console.print(
-                "  [bold green]Using native rocprofv3 selected-region counting[/bold green] "
-                f"(SDK {'.'.join(map(str, sdk_version))})"
-            )
-        return "", ""
-    if sdk_major != 1 or rocm_major is None or rocm_major < 7:
-        raise RuntimeError(
-            "ProfileLens requires a patchable rocprofv3 (rocprofiler-sdk "
-            "soversion 1 and ROCm major >= 7) to collect PMC counters correctly.\n"
-            f"  rocprofv3: {rocprofv3_path}\n"
-            f"  detected sdk soversion: {sdk_major}, rocm major: {rocm_major}\n"
-            "  The region-relative kernel-iteration fix is only available for the "
-            "ROCm 7.x rocprof-sdk tool. Incompatible rocprofv3.\n"
-            f"  `rocprofv3 --version` reported:\n{raw}"
-        )
-
-    patched_tool = (
-        _ROCPROF_PATCH_DIR / f"{rocm_major}.x" / "librocprofiler-sdk-tool.so"
-    )
-    if not patched_tool.is_file():
-        raise RuntimeError(
-            f"ProfileLens has no patched tool lib for ROCm {rocm_major}.x: "
-            f"{patched_tool} is missing.\n"
-            "  Build one from the matching rocprofiler-sdk source with the "
-            "region-relative patch (see rocprof-patch/<major>.x/README.md)."
-        )
-
-    install_root = Path(rocprofv3_path).resolve().parent.parent  # .../bin/rocprofv3 -> install root
-    sys_lib = install_root / "lib"
-    sys_tool_dir = sys_lib / "rocprofiler-sdk"
-    if not sys_tool_dir.is_dir():
-        raise RuntimeError(
-            f"could not locate the ROCm lib dir for {rocprofv3_path} "
-            f"(expected {sys_tool_dir} to exist)."
-        )
-
-    work = Path(work_dir)
-    work.mkdir(parents=True, exist_ok=True)
-    for stale in work.glob(".rocprof_prefix*"):
-        shutil.rmtree(stale, ignore_errors=True)
-    prefix = work / f".rocprof_prefix_{time.strftime('%Y%m%d%H%M%S')}"
-    plib = prefix / "lib"
-    ptool_dir = plib / "rocprofiler-sdk"
-    ptool_dir.mkdir(parents=True, exist_ok=True)
-
-    def _relink(target, link: Path) -> None:
-
-        if link.is_symlink() or link.is_file():
-            link.unlink()
-        elif link.is_dir():
-            shutil.rmtree(link, ignore_errors=True)
-        link.symlink_to(target)
-
-    for f in sys_lib.glob("librocprofiler-sdk*.so*"):
-        _relink(f.resolve(), plib / f.name)
-    for f in sys_tool_dir.glob("*"):
-        _relink(f.resolve(), ptool_dir / f.name)
-
-    for f in list(ptool_dir.glob("librocprofiler-sdk-tool.so*")):
-        f.unlink()
-    real_tool = ptool_dir / "librocprofiler-sdk-tool.so.1.1.0"
-    shutil.copy2(patched_tool, real_tool)
-    _relink("librocprofiler-sdk-tool.so.1.1.0", ptool_dir / "librocprofiler-sdk-tool.so.1")
-    _relink("librocprofiler-sdk-tool.so.1", ptool_dir / "librocprofiler-sdk-tool.so")
-
-    metrics_path = ""
-    sys_share = install_root / "share" / "rocprofiler-sdk"
-    if sys_share.is_dir():
-        _relink(sys_share.resolve(), prefix / "share")
-        metrics_path = str(sys_share.resolve())
-        (prefix / "share").unlink()
-        (prefix / "share").mkdir(exist_ok=True)
-        _relink(sys_share.resolve(), prefix / "share" / "rocprofiler-sdk")
-
-    if console:
-        console.print(
-            f"  [bold green]Using region-relative patched rocprofv3[/bold green] "
-            f"(ROCm {rocm_major}.x, sdk soversion {sdk_major})"
-        )
-        console.print(f"  [dim]--rocm-root {prefix}[/dim]")
-
-    return str(prefix), metrics_path
-
-
 def build_command(
     rocprofv3_path: str,
     output_dir: str,
@@ -283,13 +141,8 @@ def build_command(
     kernel_trace: bool = True,
     selected_regions: bool = True,
     marker_trace: bool = True,
-    rocm_root: str = "",
 ) -> list[str]:
-    """Build the full rocprofv3 command line."""
-    cmd = [rocprofv3_path]
-    if rocm_root:
-        cmd.extend(["--rocm-root", rocm_root])
-    cmd.extend(["--output-directory", output_dir])
+    cmd = [rocprofv3_path, "--output-directory", output_dir]
     if kernel_trace:
         cmd.append("--kernel-trace")
     if marker_trace:
@@ -330,7 +183,7 @@ def build_command(
 
 
 def build_kernel_regex(kernel_names: list[str]) -> str:
-    """Build a regex that matches any of the given kernel names exactly."""
+    """Match complete device symbols in the rocprofv3 kernel filter."""
     if not kernel_names:
         return ""
     import re as _re
@@ -350,7 +203,6 @@ def build_kernel_regex(kernel_names: list[str]) -> str:
 
 
 def _looks_like_script_entry(user_command: list[str]) -> bool:
-    """True when the workload is launched through a shell script."""
     if not user_command:
         return False
     if os.path.basename(user_command[0]) in {"bash", "sh"} and len(user_command) >= 2:
@@ -358,8 +210,83 @@ def _looks_like_script_entry(user_command: list[str]) -> bool:
     return user_command[0].endswith((".sh", ".bash"))
 
 
+_SCRATCH_NAME = re.compile(r"^(\d+)-(\d+)-")
+SCRATCH_RECORD = "profiler_scratch.json"
+
+
+class ProfilerScratch:
+    """Track rocprofv3 scratch files in a shared working directory."""
+
+    def __init__(self, source: Path, target: Path, audit_dirs: "tuple[Path, ...]") -> None:
+        self.source, self.target, self.audit_dirs = source, target, audit_dirs
+        self.pids: "set[int]" = set()
+        self._before = self._listing()
+
+    def _listing(self) -> dict:
+        found = {}
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(self.source):
+                with contextlib.suppress(OSError):
+                    stat = entry.stat(follow_symlinks=False)
+                    found[entry.name] = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        return found
+
+    def launched(self, pid: int) -> None:
+        """Register the launcher PID for scratch-file ownership checks."""
+        self.pids.add(int(pid))
+
+    def _recorded_pids(self) -> "set[int]":
+        # Worker audit filenames encode the PIDs belonging to this run.
+        pids = set(self.pids)
+        for directory in self.audit_dirs:
+            with contextlib.suppress(OSError):
+                pids.update(int(Path(name).stem) for name in os.listdir(directory)
+                            if name.endswith(".json") and Path(name).stem.isdecimal())
+        return pids
+
+    def collect(self) -> dict:
+        """Move only changed regular files whose PID or parent PID belongs to this run."""
+        record = {"directory": str(self.source), "moved_to": str(self.target), "moved": [], "left_in_place": []}
+        if not self.source.is_dir() or self.source.resolve() == self.target.resolve():
+            return record
+        pids = self._recorded_pids()
+        for name, identity in sorted(self._listing().items()):
+            if self._before.get(name) == identity:
+                continue
+            path = self.source / name
+            match = _SCRATCH_NAME.match(name)
+            owned = (match is not None and path.is_file() and not path.is_symlink()
+                     and bool({int(match.group(1)), int(match.group(2))} & pids))
+            if owned:
+                try:
+                    self.target.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(path), str(self.target / name))
+                    record["moved"].append(name)
+                    continue
+                except OSError:
+                    pass
+            record["left_in_place"].append(str(path))
+        if record["moved"] or record["left_in_place"]:
+            record["processes"] = sorted(pids)
+            with contextlib.suppress(OSError):
+                (self.target.parent / SCRATCH_RECORD).write_text(json.dumps(record, indent=1) + "\n")
+        return record
+
+
+@contextlib.contextmanager
+def profiler_scratch_in(run_dir: "str | Path", cwd: "str | Path | None" = None, *,
+                        audit_dirs: "tuple[str | Path, ...]" = ()):
+    """Collect this run's .rocprofv3 files on exit and record any files left in place."""
+    scratch = ProfilerScratch(Path(cwd or os.getcwd()) / ".rocprofv3", Path(run_dir) / ".rocprofv3",
+                              tuple(Path(directory) for directory in audit_dirs))
+    try:
+        yield scratch
+    finally:
+        scratch.collect()
+
+
 def run_profile(
-    rocprofv3_path: str,
+    profiler: str,
     output_dir: str,
     counters: tuple[str, ...],
     kernel_regex: str,
@@ -368,49 +295,47 @@ def run_profile(
     iteration_ids: list[int] | None = None,
     workload_timeout: float = 0.0,
     workload_idle_timeout: float = 1800.0,
+    *,
+    kineto_collection: bool = True,
+    graph_plan_dir: str | None = None,
 ) -> tuple[bool, str]:
-    """Execute rocprofv3 and return (success, stderr_output)."""
+    """Run the workload under rocprofv3 with counting restricted to selected regions."""
+    from profilelens.profile.capture import phase2_worker_environment
     from profilelens.profile.server_mode import build_wrapper_script, detect_server
 
     os.makedirs(output_dir, exist_ok=True)
-
-    rocm_root, metrics_path = prepare_patched_rocprofv3(
-        rocprofv3_path, output_dir, console=console
-    )
+    if console:
+        console.print(f"  Using rocprofv3 selected regions: {profiler}", markup=False)
 
     server_info = detect_server(user_command)
-    final_command = user_command
     server_mode = server_info is not None
 
     if server_mode:
         rocp_prefix = build_command(
-            rocprofv3_path, output_dir, counters, kernel_regex,
+            profiler, output_dir, counters, kernel_regex,
             user_command=[],
             iteration_ids=iteration_ids,
             disable_signal_handlers=True,
-            kernel_trace=False,
-            rocm_root=rocm_root,
+            # Native dispatches provide the join keys when Kineto is disabled.
+            kernel_trace=not kineto_collection,
         )
         if rocp_prefix and rocp_prefix[-1] == "--":
             rocp_prefix.pop()
 
         wrapper_path = Path(output_dir) / "profilelens_server_wrapper.sh"
-        final_command = build_wrapper_script(
+        cmd = build_wrapper_script(
             server_info, rocp_prefix, wrapper_path, user_command,
         )
-        cmd = final_command
         if console:
             console.print(
                 f"  [bold green]Server-mode detected[/bold green] "
-                f"({server_info.cmd_name}): rocprofv3 will wrap [italic]"
-                f"{server_info.cmd_name} serve[/italic] directly, not bash."
+                f"({server_info}): rocprofv3 will wrap the server directly."
             )
             console.print(f"  [dim]Wrapper written to: {wrapper_path}[/dim]")
     else:
         cmd = build_command(
-            rocprofv3_path, output_dir, counters, kernel_regex, user_command,
+            profiler, output_dir, counters, kernel_regex, user_command,
             iteration_ids=iteration_ids,
-            rocm_root=rocm_root,
         )
         if console and _looks_like_script_entry(user_command):
             console.print(
@@ -421,44 +346,24 @@ def run_profile(
                 "per-process profiling output is flushed before returning.[/dim]"
             )
 
-    cmd_log_path = os.path.join(output_dir, "rocprofv3_cmd.log")
-    with open(cmd_log_path, "w") as f:
-        f.write(" ".join(repr(a) if " " in a else a for a in cmd) + "\n")
-
-    if console:
-        console.print(f"  [dim]Running: {' '.join(cmd[:6])} ... {' '.join(cmd[-3:])}[/dim]")
-        console.print(f"  [dim]Full command saved to: {cmd_log_path}[/dim]")
-
     stdout_path = os.path.join(output_dir, "rocprofv3_stdout.log")
     stderr_path = os.path.join(output_dir, "rocprofv3_stderr.log")
 
-    shim_dir = str(Path(__file__).resolve().parent / "_worker_shim")
-    child_env = os.environ.copy()
-    existing_pp = child_env.get("PYTHONPATH", "")
-    child_env["PYTHONPATH"] = (
-        shim_dir + os.pathsep + existing_pp if existing_pp else shim_dir
-    )
-    child_env["PROFILELENS_ROCPROF_FINALIZE"] = "fork"
     audit_dir = os.path.join(output_dir, ".profilelens_audit")
     os.makedirs(audit_dir, exist_ok=True)
-    child_env["PROFILELENS_AUDIT_DIR"] = audit_dir
-    child_env["PROFILELENS_PHASE2"] = "1"
-    child_env["PROFILELENS_NATIVE_SELECTED_REGIONS"] = "0" if rocm_root else "1"
-    if "PROFILELENS_GRAPH_PLAN" not in child_env:
-        base = Path(output_dir)
-        for candidate in (base / ".profilelens_dtype_phase1",
-                          base.parent / ".profilelens_dtype_phase1"):
-            if candidate.is_dir() and any(candidate.glob("*.json")):
-                child_env["PROFILELENS_GRAPH_PLAN"] = str(candidate)
-                break
-    if metrics_path:
-        child_env["ROCPROFILER_METRICS_PATH"] = metrics_path
-    lib_dir = Path(rocm_root) / "lib"
-    if rocm_root and lib_dir.is_dir():
-        existing_ld = child_env.get("LD_LIBRARY_PATH", "")
-        child_env["LD_LIBRARY_PATH"] = (
-            str(lib_dir) + os.pathsep + existing_ld if existing_ld else str(lib_dir)
-        )
+    child_env = os.environ.copy()
+    child_env.update(roctx_environment(profiler))
+    child_env.update(phase2_worker_environment(
+        audit_dir, pythonpath=child_env.get("PYTHONPATH", ""),
+        kineto_collection=kineto_collection,
+    ))
+    if not kineto_collection:
+        # Standalone profiler triggers must remain independent of server readiness.
+        child_env.pop("PROFILELENS_ARM_FILE", None)
+    # Graph identities are local to the current trace pass.
+    child_env.pop("PROFILELENS_GRAPH_PLAN", None)
+    if graph_plan_dir:
+        child_env["PROFILELENS_GRAPH_PLAN"] = str(Path(graph_plan_dir).resolve())
 
     from profilelens.profile._proc_utils import (
         WorkloadTimeout,
@@ -467,12 +372,14 @@ def run_profile(
     )
 
     try:
-        with open(stdout_path, "w") as so, open(stderr_path, "w") as se:
+        with profiler_scratch_in(output_dir, audit_dirs=(audit_dir,)) as scratch, \
+                open(stdout_path, "w") as so, open(stderr_path, "w") as se:
             proc = subprocess.Popen(
                 cmd, stdout=so, stderr=se, text=True, env=child_env,
                 start_new_session=True,
             )
             try:
+                scratch.launched(proc.pid)
                 returncode = wait_with_watchdog(
                     proc,
                     wall_timeout=workload_timeout,
@@ -482,15 +389,9 @@ def run_profile(
             finally:
                 reap_process_group(proc.pid, console=console, label="Phase 2", log_dir=output_dir)
     except WorkloadTimeout as exc:
-        reap_process_group(proc.pid, console=console, label="Phase 2 (timeout)", log_dir=output_dir)
         return False, f"rocprofv3 workload {exc.reason}"
     except FileNotFoundError:
-        return False, f"rocprofv3 not found at {rocprofv3_path}"
-
-    class _R:
-        pass
-    result = _R()
-    result.returncode = returncode
+        return False, f"rocprofv3 not found at {profiler}"
 
     try:
         with open(stderr_path) as f:
@@ -498,13 +399,13 @@ def run_profile(
     except OSError:
         stderr_text = ""
 
-    if result.returncode != 0:
+    if returncode != 0:
         try:
             with open(stdout_path) as f:
                 stdout_text = f.read()
         except OSError:
             stdout_text = ""
-        msg = stderr_text or stdout_text or f"Exit code {result.returncode}"
+        msg = stderr_text or stdout_text or f"Exit code {returncode}"
         return False, msg
 
     return True, stderr_text
