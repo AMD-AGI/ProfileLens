@@ -1,299 +1,205 @@
 # ProfileLens
 
-GPU performance analysis pipeline that combines Perfetto trace analysis with
-hardware counter profiling and empirical roofline modeling.  ProfileLens
-identifies the hottest kernels from a trace, resolves each kernel's compute
-dtype from live execution, profiles them with `rocprofv3` in a single pass,
-classifies bottlenecks against per-dtype empirical roofline ceilings, and ranks
-kernels by the end-to-end time recoverable if each reached its ceiling.
-
-The primary entry point is **`full-analysis`** — one command takes a workload to
-a ranked, consolidated kernel report. 
+ProfileLens ranks GPU kernels by execution time in PyTorch, vLLM, and SGLang
+workloads. It collects GPU HW counters for the top kernels and compares their
+performance with measured compute and bandwidth limits on AMD GPUs.
 
 ## Install
 
-```bash
-pip install -e .
+Use Python 3.10+ in your workload environment. Live profiling requires Linux
+x86-64, ROCm, and a supported AMD GPU. Install the ProfileLens wheel or run
+`python -m pip install -e .` from this checkout.
+
+## Profile a workload
+
+Place the profiling window around the part of your workload you want to
+measure. ProfileLens analyzes the GPU kernels that run inside that window.
+
+### Examples of what you can profile
+
+**A full model forward pass.** Wrap the call to the model in `torch.profiler`.
+
+```python
+model_id = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+model = load_model(model_id, ...)
+...
+with torch.profiler.profile(record_shapes=True) as prof:
+    output = model(**inputs)
+
+prof.export_chrome_trace(trace_path)
 ```
 
-Requires Python 3.10+.
+**A single model block.** Here the window covers the input projections,
+FlashAttention, and the output projection.
 
-### System Requirements
+```python
+with torch.profiler.profile(record_shapes=True) as prof:
+    q, k, v = project_qkv(hidden_states)
+    context = flash_attn_func(q, k, v, causal=True)
+    output = out_proj(context.flatten(2))
 
-- AMD GPU supported by the installed ROCm release
-- ROCm providing `rocprofv3` and `rocprofv3-avail` (HW counters)
-- The GPU is auto-detected at runtime; no manual configuration needed
-- Optional: `llvm-cxxfilt` or `c++filt` to match mangled C++ kernel names
-
-ROCprofiler-SDK 1.4.1+ is used natively. Older ROCm 7.x installs use the
-bundled, temporary patched `librocprofiler-sdk-tool.so`; see
-[`rocprof-patch/7.x/README.md`](rocprof-patch/7.x/README.md) for its source,
-license, checksum, rebuild instructions, upstream status, and removal plan.
-
-### Optional one-time setup
-
-Pre-fetch the roofline benchmark so later runs can use it:
-
-```bash
-profilelens setup-roofline --measure --device 0   # fetch the benchmark, measure peaks now on specified device and cache the results
+prof.export_chrome_trace(trace_path)
 ```
 
-If skipped, `full-analysis` fetches it automatically on first use.
+**A set of framework operators (e.g., PyTorch, vLLM, SGLang).** Use your
+framework's profiling API with trace export enabled. This window captures
+the operators that run during prefill and decode.
 
-## Quick Start — `full-analysis`
-
-Run the workload, analyze the trace, profile the top-K kernels, and produce a
-consolidated report — all in one command:
-
-```bash
-profilelens full-analysis \
-  --top-k 10 \
-  --output-dir ./profilelens_run \
-  -- python my_workload.py
+```python
+engine.start_profile()
+outputs = engine.generate(prompts, sampling_params)
+engine.stop_profile()
 ```
 
-The workload must have `torch.profiler` / kineto tracing enabled internally,
-and must join its worker processes before exiting so profiling output is flushed.
-
-ProfileLens will:
-
-1. Execute the workload (with a shim that hooks Pytorch profiler, triton launches and HIP/CUDA
-   graph capture) and generate the trace (Phase 1)
-2. Analyze the trace to identify the top-K kernels and resolve each
-   kernel's compute dtype 
-3. Measure empirical GPU peaks with the fetched roofline benchmark
-4. Re-run the workload under `rocprofv3` with a single-pass, multi-dtype-aware
-   HW counter set scoped to the top-K kernels (Phase 2)
-5. Compute per-kernel metrics, score each against its own dtype's roofline,
-   classify bottlenecks, rank by recoverable end-to-end time, and generate the
-   consolidated report
-
-Useful options: `--top-k` (default 10), `--output-dir`,
-`--refresh-roofline` (force a fresh roofline benchmark measurement), `--output {rich,json,markdown}`,
-`--workload-timeout` (total seconds, default no limit), `--workload-idle-timeout`
-(stop after this many seconds without progress, default 1800).
-
-### Counter coverage
-
-Kernels whose dtype cannot be resolved are reported as `UNKNOWN`; they are never
-assigned another kernel's dtype or compute ceiling. Counter coverage can be steered
-without changing that attribution:
+### Run ProfileLens
 
 ```bash
-# Add MFMA counter families for these dtypes
-profilelens full-analysis --dtypes BF16,FP8,FP4 -- python my_workload.py
-
-# Or request exact counters (must fit in one pass; never silently dropped)
-profilelens full-analysis \
-  --counters SQ_INSTS_VALU_MFMA_MOPS_BF16,SQ_INSTS_VALU_MFMA_MOPS_F8 \
-  -- python my_workload.py
+profilelens full-analysis -- python workload.py
 ```
 
-**Outputs** (saved to `--output-dir`):
+Open **`./profilelens_run/report.html`**. ProfileLens also writes
+`REPORT.md` and `report.json`, regardless of the terminal format.
 
-| File | Description |
-|------|-------------|
-| `REPORT.md` | Human-readable report: kernel data, HW counters, per-dtype peaks, gap analysis |
-| `report.json` | Structured JSON: kernel data, HW counters, per-dtype peaks, gap analysis |
-| `analysis.json` | Phase 1 Perfetto trace |
-| `roofline.png` | Roofline scatter of the top-K kernels |
-| `dtype_resolution.json` | Per-kernel dtype sources, unresolved kernels and counter coverage |
+### How it works
 
-### Configuration
-
-Set `PROFILELENS_HOME` to relocate the config file and roofline caches
-(default `~/.profilelens`).
-
-### Python capture API
-
-`profilelens.profile.capture` collects the trace and counters in a single workload
-run and analyzes saved windows without replay (`prepare_capture`,
-`build_capture_command`, `analyze_capture_window`). Requires ROCprofiler-SDK 1.4.1+.
-
----
-
-## How it works
-
-### 1. Dtype detection
-
-Modern inference mixes precisions. ProfileLens resolves **each kernel's compute dtype** so it can enable the right HW counters and score the kernel against the right roofline ceiling. It does this from *execution* hooks:
-
-1. **torch.profiler hook** — links a GPU kernel to its launching `aten` CPU op input dtype
-2. **triton.runtime hook** — records the dtypes of tensor args at each Triton kernel
-   launch
-3. **torch.CUDAGraph hook** — records op dtypes and operand shapes during graph
-   capture and restores them for replayed kernel dispatches
-4. **MLIR-DSL launch hook** — records dtypes (and arg shapes) at each MLIR-based DSL
-   kernel launch e.g. FlyDSL. 
-
-### 2. Single-pass, multi-dtype-aware counters
-
-HW counters are collected via `rocprofv3` in **one profiling pass**, scoped to the
-top-K kernels. The set adapts to the observed dtypes and the installed SDK's
-runtime counter inventory and single-pass compatibility result:
-
-- one `MFMA_MOPS` counter per observed compute dtype (BF16/FP16/FP8/…),
-- VALU instructions (vector-engine FLOPs/utilization),
-- `SQ_WAVE_CYCLES` (time-integrated occupancy),
-- VMEM/LDS issue-stall counters,
-- HBM byte counters and L1/L2 cache-hit signals.
-
-The exact counter count is selected at runtime. If all desired signals do not
-fit in one pass, lower-priority optional signals are omitted and reported.
-
-### 3. Empirical roofline
-
-ProfileLens measures **empirical** peaks rather than using theoretical specs. So ProfileLens **fetches the upstream rocprof-compute roofline microbenchmark** and runs it against the local ROCm. It measures HBM bandwidth and a per-dtype MFMA ceiling, cached per GPU model in `~/.profilelens/roofline_cache/` See `setup-roofline` to pre-seed it.
-
-### 4. Ranking & per-kernel metrics
-
-Kernels are selected by top-K E2E time, then ranked by **Max E2E Gain**:
-
-```
-Max E2E Gain = (1 - %Roofline/100) x E2E Time%
-%Roofline    = achieved / attainable-at-this-AI, vs the roofline ceiling
+```text
+Pass 1   Workload profiling window
+           |-- Torch trace -> Perfetto -> top K kernels by GPU time
+           |-- PyTorch / framework hooks -> shapes, data types, graph launches
+           v
+         Select GPU HW counters for the top kernels and their data types
+           |
+           v
+Pass 2   rocprofv3 replay (Torch tracing off)
+           |-- Kernel filter (--kernel-include-regex) + counters (--pmc)
+           |-- Profiler start/stop -> ROCTx counter ranges
+           v
+         Kernel report = original trace timing + counters per dispatch
 ```
 
-This deprioritizes kernels already near their ceiling even if they dominate E2E time.
+ProfileLens sums GPU time across ranks for each active recording cycle.
+The top K kernels from all cycles share one counter pass.
 
-Each profiled kernel's detail includes:
+## How to read the results
 
-- **From trace** (Phase 1): E2E time share, dispatch count, op/shape, dtype.
-- **From roofline & rocprof profiling** (Phase 2): 
-  - **Arithmetic Intensity** (FLOP/byte).
-  - **Achieved BW** (% of HBM peak). 
-  - **Achieved FLOPs** (% of the kernel's dtype MFMA peak).
-  - **VALU (vector engine) % busy** (vector-ALU duty cycle).
-  - **Occupancy** (concurrent-wave residency), L1/L2 hit rates, VMEM/LDS issue-stall. 
-- **Classification**: COMPUTE / MEMORY / LATENCY / BALANCED.
-- **Gap analysis**: deterministic hints from metric thresholds.
-- **Roofline chart** (`roofline.png`): kernels plotted against the HBM diagonal and
-  one MFMA ceiling per observed dtype.
+| Report field | What it shows |
+|---|---|
+| GPU time and share | From the Torch trace, before HW counter collection |
+| Compute and bandwidth | Estimated rates from replay counters and original kernel times |
+| Utilization | Estimated rate divided by the peak measured with `rocprof-compute` |
+| Headroom | Modeled gap to the limiting compute or bandwidth peak |
+| Priority | Original GPU time share × headroom. A 20% share and 50% headroom give 10% priority |
 
-Metric notes:
+Priority helps choose what to investigate. It does not predict a speedup.
 
-- **FLOPs** = sum of collected floating-point MFMA families (512 ops per `MFMA_MOPS` unit).
-- **Memory traffic** comes from SDK `FETCH_SIZE`/`WRITE_SIZE` or DRAM request counters.
-- **Occupancy / VALU busy** use the SDK's `OccupancyPercent` / `VALUBusy`.
-- Missing counters are reported as `N/A` (`null` in JSON), never as zero.
+**Counters.** ProfileLens selects compatible matrix, HBM traffic, and cache
+counters. FP8 E4M3 and E5M2, for example, share the F8 matrix counter.
+`--counters` overrides `--dtypes`. See `dtype_resolution.json` for input types
+and [metrics.py](profilelens/profile/metrics.py) for unit conversions.
 
-#### Report table shape
+**Multi-GPU runs.** ProfileLens supports multi-GPU runs and collects counters
+from all participating GPUs across all ranks.
 
-```
-Top-10 Kernels by E2E Time — Ranked by Max E2E Gain
+**Output**
 
- # | Kernel | E2E Time% | Type | Dtype | FLOP/byte (AI) | % of HW peak | Max E2E Gain% | Stall
-```
-
-Measured example results are intentionally not included in the public source
-tree. Generate a report from your own workload to populate these fields.
-
-#### Pipeline
-
-```
-  Phase 1: Trace collection & analysis
-  ------------------------------------
-    user workload  (shim: Pytorch Profiler, Triton, CUDA-graph dtype hooks)
-              |  ->  torch.profiler trace  +  per-kernel dtype facts
-              v
-    perfetto trace-processor  ->  top-K kernels + per-kernel dtypes + analysis.json
-
-  Phase 2: HW counter profiling & report
-  --------------------------------------
-    fetched roofline benchmark                       ->  cached empirical peaks
-              |
-    rocprofv3 -- user workload                       (multi-dtype counters,
-              |                                        --selected-regions = top-K)
-              v
-    *_counter_collection.csv  ->  parse + metrics + bottleneck + roofline plot
-              |
-              v
-    report.json  +  REPORT.md
+```text
+report.html          Self-contained HTML report
+REPORT.md            Markdown report
+roofline.png         Roofline chart
+report.json          Machine-readable report
+analysis.json        Torch trace analysis
+trace-*/             Torch trace output paths and metadata
+profile/             Raw per-GPU HW counters and metadata
 ```
 
-## Architecture
+With one worker and multiple cycles, each cycle gets its own report directory.
+Use a new `--output-dir` to keep the entire run.
 
+## Optional settings
+
+Place optional flags before `--`, as in
+`profilelens full-analysis --top-k 5 -- python workload.py`.
+
+| Option | Default | Description |
+|---|---|---|
+| `--top-k` | `10` | Kernels per cycle by total GPU time |
+| `--sample-dispatches` | `0` (all) | Samples per kernel. Multiple cycles use all dispatches |
+| `--dtypes` | No hints | Data type hints, e.g. `BF16,FP8` |
+| `--counters` | Automatic | Explicit one-pass list, e.g. `GRBM_COUNT,SQ_WAVES` |
+| `--run-roofline` / `--no-roofline` | Enabled | Use cached peaks or measure them if missing |
+| `--refresh-roofline` | Off | Remeasure cached peaks |
+| `--output-dir` | `./profilelens_run` | Results directory, e.g. `./run-2` |
+| `--output` / `-o` | `rich` | Terminal format only (`rich`, `json`, `markdown`) |
+| `--workload-timeout` | `0` (unlimited) | Seconds per run |
+| `--workload-idle-timeout` | `1800` | Idle limit in seconds (`0` disables) |
+
+## Other workflows
+
+### Orchestrate with Magpie
+
+[Magpie](https://github.com/AMD-AGI/Magpie) can orchestrate your local vLLM
+or SGLang benchmark or workload, including launch and replay. To enable
+ProfileLens, set `benchmark.profiler.profilelens.enabled` to `true` in your
+Magpie configuration.
+
+```yaml
+benchmark:
+  run_mode: local
+  profiler:
+    profilelens:
+      enabled: true
 ```
-profilelens/
-  cli.py                  # Typer CLI entry point
-  config.py               # Configuration management
-  dtypes.py               # Core data types (KernelProfile, RooflinePeaks, ...)
-  trace/                  # Perfetto trace analysis (Phase 1)
-    processor.py          #   TraceProcessor wrapper (auto-decompresses .json.gz)
-    queries.py            #   Pre-built SQL queries
-    formatter.py          #   JSON / Markdown / Rich output
-    categories.py         #   Op categorization (gemm, attention, norm, …)
-  profile/                # HW counter profiling (Phase 2)
-    runner.py             #   Sets up the workload to be profiled
-    _worker_shim/         #   shim: hooks torch.profiler, triton launch,
-                          #     HIP/CUDA-graph capture and replay context
-    gpu_detect.py         #   Discover GPU properties via rocprofv3-avail
-    counter_sets.py       #   Runtime-capability-aware, multi-dtype counter plan
-    dtype_detect.py       #   Per-kernel dtype resolution 
-    rocprofv3.py          #   rocprofv3 PMC counter builder & runner
-    roofline_bench.py     #   Fetch, run and cache the empirical rocprof-compute roofline benchmark
-    parser.py             #   CSV parser for rocprofv3 output
-    kernel_context.py     #   Phase 1 → per-kernel Module / Op / Shape / dtype join
-    metrics.py            #   Derived metric computation
-    bottleneck.py         #   Bottleneck classification
-    roofline.py           #   Per-dtype roofline model (parses empirical peaks)
-    roofline_plot.py      #   roofline.png chart
-    report.py             #   Consolidated report formatter
-```
 
----
+ProfileLens sets up framework hooks before the first launch. It uses the Torch
+trace and hook data to select kernels and counters, collects GPU HW counters
+during replay, and generates the kernel report.
 
-## Other commands
+### Run ProfileLens directly
 
-The primary workflow is `full-analysis` above. These secondary commands support
-narrower tasks.
-
-### Standalone kernel profiling — `profile`
-
-Profile specific kernels (by name, or from a prior `analyze` JSON) without
-re-deriving the whole pipeline — useful for iterating on a known kernel:
+With `full-analysis`, ProfileLens launches both passes and generates the
+report independently.
 
 ```bash
-profilelens profile --from-analysis analysis.json --top-k 10 \
-  --output-dir ./profilelens_run -- python my_workload.py
+profilelens full-analysis -- python workload.py
+
+# Reuse the ranking from a previous run
+profilelens profile --from-analysis ./profilelens_run/analysis.json \
+    --output-dir ./replay -- python workload.py
+
+# Profile a kernel by name
+profilelens profile --kernel-names my_kernel --output-dir ./kernel -- python workload.py
+
+# Query an exported Torch trace with Perfetto
+profilelens analyze trace.json
+profilelens tables trace.json
+profilelens schema trace.json slice
+profilelens query trace.json "select count(*) as slices from slice"
 ```
 
-Key options: `--kernel-names` (exact names), `--from-analysis`, `--trace`, `--top-k`,
-`--counter-set auto|custom`, `--counters`, `--dtypes`, `--run-roofline/--no-roofline`,
-`--refresh-roofline`, `--output {rich,json,markdown}`.
+## Automatic profiler setup
 
-### Trace analysis — `analyze` / `query`
+ProfileLens requires **ROCprofiler-SDK 1.4.1+** to collect GPU HW counters.
+It automatically checks the SDK version and uses pip to install AMD's
+[rocm-sdk-core](https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-core/)
+and [rocm-profiler](https://stable.repo.amd.com/rocm/core/whl-next/rocm-profiler/)
+wheels when needed.
 
-Run the pre-built deterministic analysis or inspect a trace with your own SQL:
+### Optional setup commands
 
 ```bash
-profilelens analyze trace.json          # pre-built SQL queries
-profilelens query / tables / schema     # raw SQL, table list, column schema
+python -m profilelens.profile.install_rocprof_sdk  # Install or update now (normally on demand)
+profilelens setup-roofline --measure --device 0   # Measure peaks now (normally on first use)
+profilelens served trace-processor                # Check for Perfetto (auto-download on first use)
 ```
-
-Use `--output rich`, `--output json`, or `--output markdown` with `analyze`
-to select the output format.
-
-### Command reference
-
-| Command | Purpose |
-|---------|---------|
-| `full-analysis` | **Primary** — trace + analysis + profiling + consolidated report |
-| `setup-roofline` | Fetch (and optionally `--measure`) the empirical roofline benchmark |
-| `profile` | Profile specific kernels with HW counters + empirical roofline |
-| `analyze` | Pre-built deterministic SQL queries over a trace |
-| `query` / `tables` / `schema` | Raw SQL / table list / column schema |
 
 ## License
 
 ProfileLens is licensed under the MIT License. See [`LICENSE.TXT`](LICENSE.TXT).
-Bundled and runtime-downloaded third-party material is documented in
+Runtime-downloaded third-party material is documented in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Contact
 
-For questions, issues, or contributions, please reach out to the maintainers:
+Maintained by Hari Thangirala — [@hthangirala](https://github.com/hthangirala) · hari.thangirala@amd.com
 
-- Hari Thangirala — [@hthangirala](https://github.com/hthangirala) · hari.thangirala@amd.com
-
-For bugs and feature requests, open a [GitHub Issue](https://github.com/AMD-AGI/ProfileLens/issues).
+[Report a bug or request a feature](https://github.com/AMD-AGI/ProfileLens/issues).

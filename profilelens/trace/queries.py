@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -15,12 +16,23 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class PrebuiltQuery:
-    """A named, pre-written SQL query."""
-
     label: str
     sql: str
     description: str = ""
     internal: bool = False
+
+
+def pool_symbols(rows: Iterable[tuple[str, int, int]]) -> list[tuple[str, int, int, int]]:
+    """Pool nanoseconds and dispatch counts by symbol before breaking ties by name."""
+    totals: dict[str, list[int]] = {}
+    for name, ns, count in rows:
+        if name:
+            entry = totals.setdefault(name, [0, 0, 0])
+            entry[0] += ns
+            entry[1] += count
+            entry[2] += 1
+    return [(name, ns, count, exports) for name, (ns, count, exports)
+            in sorted(totals.items(), key=lambda item: (-item[1][0], item[0]))]
 
 
 TOP_SLOWEST_KERNELS = PrebuiltQuery(
@@ -46,7 +58,7 @@ AGGREGATE_KERNEL_TIME = PrebuiltQuery(
         "FROM slice "
         "WHERE cat = 'kernel' "
         "GROUP BY name "
-        "ORDER BY total_ms DESC"
+        "ORDER BY total_ms DESC, name ASC"
     ),
 )
 
@@ -265,24 +277,28 @@ PROFILING_QUERIES: tuple[PrebuiltQuery, ...] = (
 
 
 def get_default_queries() -> tuple[PrebuiltQuery, ...]:
-    """Return the default set of pre-built SQL queries."""
     return DEFAULT_QUERIES
 
 
 def get_profiling_queries() -> tuple[PrebuiltQuery, ...]:
-    """Return the minimal query set for the profiling pipeline."""
+    """Return the queries required for profiling."""
     return PROFILING_QUERIES
 
 
-GEMM_OPS = frozenset({
-    "aten::bmm", "aten::addmm", "aten::mm", "aten::_scaled_mm", "aten::baddbmm",
-})
+# PyTorch (operand index, matrix axis) skips the bias input and leading batch axis when present.
+_GEMM_LAYOUTS = {
+    "aten::mm": (0, 0),
+    "aten::_scaled_mm": (0, 0),
+    "aten::addmm": (1, 0),
+    "aten::bmm": (0, 1),
+    "aten::baddbmm": (1, 1),
+}
 
 
 def build_cpu_op_gpu_time(
     cpu_ext: "QueryResult", gpu_ext: "QueryResult",
 ) -> "QueryResult":
-    """Build 'CPU Op GPU Kernel Time' from simple External id queries in Python."""
+    """Join GPU durations to CPU operators by external ID."""
     from profilelens.dtypes import QueryResult
 
     ext_to_gpu: dict[int, list[tuple[int, int]]] = defaultdict(list)
@@ -324,9 +340,8 @@ def build_cpu_op_gpu_time(
 def build_shape_breakdowns(
     cpu_ext: "QueryResult", gpu_ext: "QueryResult", dims: "QueryResult",
 ) -> tuple["QueryResult", "QueryResult"]:
-    """Build GEMM Shape Breakdown and Op Shape Breakdown from simple queries."""
+    """Group GEMM and operator timings by input shape."""
     from profilelens.dtypes import QueryResult
-    import re
 
     ext_to_gpu_dur: dict[int, int] = defaultdict(int)
     ext_to_gpu_ids: dict[int, set] = defaultdict(set)
@@ -337,8 +352,6 @@ def build_shape_breakdowns(
     slice_dims: dict[int, dict[str, int]] = defaultdict(dict)
     for row in (dims.rows or ()):
         slice_dims[row["slice_id"]][row["key"]] = row["int_value"]
-
-    _dim_re = re.compile(r"args\.Input Dims\[(\d+)\]\[(\d+)\]")
 
     gemm_groups: dict[tuple, dict] = {}
     op_groups: dict[tuple, dict] = {}
@@ -351,11 +364,13 @@ def build_shape_breakdowns(
         name = row["name"]
         sd = slice_dims.get(row["id"], {})
 
-        if name in GEMM_OPS:
-            M = sd.get("args.Input Dims[1][0]")
-            K = sd.get("args.Input Dims[1][1]")
-            N = sd.get("args.Input Dims[2][1]")
-            key = (name, M, K, N)
+        if name in _GEMM_LAYOUTS:
+            left, axis = _GEMM_LAYOUTS[name]
+            batch = sd.get(f"args.Input Dims[{left}][0]") if axis else None
+            M = sd.get(f"args.Input Dims[{left}][{axis}]")
+            K = sd.get(f"args.Input Dims[{left}][{axis + 1}]")
+            N = sd.get(f"args.Input Dims[{left + 1}][{axis + 1}]")
+            key = (name, batch, M, K, N)
             if key not in gemm_groups:
                 gemm_groups[key] = {"inv_ids": set(), "gpu_ids": set(), "gpu_ns": 0}
             g = gemm_groups[key]
@@ -378,9 +393,10 @@ def build_shape_breakdowns(
             g["gpu_ns"] += gpu_ns
 
     gemm_rows = []
-    for (name, M, K, N), g in sorted(gemm_groups.items(), key=lambda x: -x[1]["gpu_ns"]):
+    for (name, batch, M, K, N), g in sorted(gemm_groups.items(), key=lambda x: -x[1]["gpu_ns"]):
         gemm_rows.append({
-            "cpu_op": name, "M": M, "K": K, "N": N,
+            "cpu_op": name, **({"batch": batch} if batch is not None else {}),
+            "M": M, "K": K, "N": N,
             "invocations": len(g["inv_ids"]),
             "gpu_events": len(g["gpu_ids"]),
             "total_gpu_ms": round(g["gpu_ns"] / 1_000_000, 4),
@@ -397,12 +413,13 @@ def build_shape_breakdowns(
             row["weight"] = f"({w0},{w1},{w2},{w3})"
         op_rows.append(row)
 
+    batch_column = ("batch",) if any("batch" in row for row in gemm_rows) else ()
     return (
         QueryResult(
             sql="(Python shape grouping)",
             label="GEMM Shape Breakdown",
             rows=tuple(gemm_rows),
-            columns=("cpu_op", "M", "K", "N", "invocations", "gpu_events", "total_gpu_ms"),
+            columns=("cpu_op", *batch_column, "M", "K", "N", "invocations", "gpu_events", "total_gpu_ms"),
         ),
         QueryResult(
             sql="(Python shape grouping)",
@@ -417,7 +434,7 @@ def build_category_summary(
     parent_chain_result: "QueryResult",
     id_names_result: "QueryResult",
 ) -> "QueryResult":
-    """Attribute GPU time to each op's outermost categorized ancestor (TraceLens style)."""
+    """Attribute GPU time to the outermost categorized ancestor, following TraceLens."""
     from profilelens.dtypes import QueryResult
     from profilelens.trace.categories import categorize_op, display_category
 

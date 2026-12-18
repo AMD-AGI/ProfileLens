@@ -1,7 +1,7 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Kernel-name normalization across the Phase 1 / Phase 2 namespace boundary."""
+"""Normalize device symbols for matching traces to counter records."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 
-# Kineto reports the kernel descriptor (.kd); rocprofv3 the kernel symbol.
+# Kineto may append the kernel descriptor suffix .kd to the device symbol.
 _KD_SUFFIXES = (" [clone .kd]", "[clone .kd]", ".kd")
 
 
@@ -34,41 +34,73 @@ def canonical_kernel_name(name: str) -> str:
 
 
 @lru_cache(maxsize=1)
+def _demangler_paths() -> tuple[str, ...]:
+    """Prefer LLVM for newer C++ manglings that GNU c++filt may leave unchanged."""
+    import importlib.util
+
+    found: list[str] = []
+    candidates = [shutil.which("llvm-cxxfilt"), "/opt/rocm/llvm/bin/llvm-cxxfilt"]
+    try:
+        spec = importlib.util.find_spec("_rocm_sdk_core")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        candidates.append(str(Path(spec.origin).parent / "lib" / "llvm" / "bin" / "llvm-cxxfilt"))
+    candidates.append(shutil.which("c++filt"))
+    for tool in candidates:
+        if tool and tool not in found and Path(tool).is_file() and os.access(tool, os.X_OK):
+            found.append(tool)
+    return tuple(found)
+
+
+@lru_cache(maxsize=1)
 def _demangler_path() -> str | None:
-    """Prefer LLVM's spelling, then use the standard GNU binutils demangler."""
-    tool = shutil.which("llvm-cxxfilt")
-    if tool:
-        return tool
-    rocm_tool = Path("/opt/rocm/llvm/bin/llvm-cxxfilt")
-    if rocm_tool.is_file() and os.access(rocm_tool, os.X_OK):
-        return str(rocm_tool)
-    return shutil.which("c++filt")
+    tools = _demangler_paths()
+    return tools[0] if tools else None
+
+
+def _demangle_symbol(name: str) -> str:
+    """Keep the original spelling if demangling fails."""
+    return demangle_with_tool(name)[0]
 
 
 @lru_cache(maxsize=8192)
-def _demangle_symbol(name: str) -> str:
-    """Demangle an Itanium C++ symbol via stdin; return the input on failure."""
+def demangle_with_tool(name: str) -> tuple[str, str | None]:
+    """Return the demangled symbol and tool path, or the unchanged name and None."""
     if not name.startswith("_Z") or any(char in name for char in "\r\n\0"):
-        return name
-    tool = _demangler_path()
-    if tool is None:
-        return name
-    try:
-        result = subprocess.run(
-            [tool, "--no-strip-underscore"], input=name + "\n",
-            capture_output=True, text=True, timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        return name
-    output = result.stdout.strip()
-    if result.returncode or not output or "\n" in output or "\r" in output:
-        return name
-    return output
+        return name, None
+    primary = _demangler_path()
+    if primary is None:
+        return name, None
+    for tool in dict.fromkeys([primary, *_demangler_paths()]):
+        try:
+            result = subprocess.run(
+                [tool, "--no-strip-underscore"], input=name + "\n",
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            continue
+        output = result.stdout.strip()
+        if result.returncode or not output or "\n" in output or "\r" in output or output == name:
+            continue
+        return output, tool
+    return name, None
+
+
+def demanglers_found() -> list[str]:
+    """List installed demanglers in lookup order."""
+    primary = _demangler_path()
+    return [Path(tool).name for tool in dict.fromkeys([primary, *_demangler_paths()])] if primary else []
 
 
 def boundary_kernel_name(name: str) -> str:
     """A text identity for trace/counter joins, separate from raw symbol hashes."""
     return canonical_kernel_name(_demangle_symbol(canonical_kernel_name(name)))
+
+
+def replay_key(name: str) -> str:
+    """Normalize decoration and whitespace while preserving the full template signature."""
+    return " ".join(boundary_kernel_name(name).split())
 
 
 def kernel_name_variants(name: str) -> tuple[str, ...]:
@@ -82,7 +114,7 @@ def kernel_name_variants(name: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(variant for variant in (
         original, strip_descriptor_suffix(original), canonical,
         demangled, demangled_canonical,
-        f"void {canonical}", f"void {demangled_canonical}",  # expose conflicts in both spellings
+        f"void {canonical}", f"void {demangled_canonical}",
     ) if variant))
 
 
